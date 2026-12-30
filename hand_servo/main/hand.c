@@ -109,6 +109,7 @@ static hand_status_t execute(hand_t *hand, const proto_frame_t *rq, proto_frame_
     switch (rq->cmd) {
         case CMD_GET_INFO:
             reply_u8(reply, HAND_SERVOS);
+            reply_u8(reply, hand->reset_reason);
             memcpy(reply->payload + reply->len, HAND_FW_VERSION, strlen(HAND_FW_VERSION));
             reply->len += (uint8_t)strlen(HAND_FW_VERSION);
             break;
@@ -147,6 +148,7 @@ static hand_status_t execute(hand_t *hand, const proto_frame_t *rq, proto_frame_
                 reply_u16(reply, hand->target[i]);
                 reply_u16(reply, hand->current[i]);
             }
+            reply_u8(reply, hand->boot);
             break;
 
         case CMD_SET_CALIBRATION: {
@@ -206,6 +208,13 @@ void hand_step(hand_t *hand, uint32_t now_ms, uint32_t period_ms) {
 
     // degrees/s * ms / 100 = tenths of a degree; at least one, so slow speeds still move.
     uint32_t step = hand->settings.speed * period_ms / 100;
+    uint32_t moving = 0;
+    for (int id = 0; id < HAND_SERVOS; ++id) {
+        moving += hand->target[id] != hand->current[id];
+    }
+    if (moving * 100 > HAND_TOTAL_SPEED_PERCENT) {
+        step = step * HAND_TOTAL_SPEED_PERCENT / (moving * 100);
+    }
     if (step == 0) {
         step = 1;
     }

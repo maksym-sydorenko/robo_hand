@@ -1,9 +1,11 @@
 #include "wifi.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "esp_check.h"
 #include "esp_event.h"
+#include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_random.h"
 #include "esp_timer.h"
@@ -12,32 +14,30 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lwip/sockets.h"
-#include "mbedtls/md.h"
 
-#define RECONNECT_US (2 * 1000 * 1000)
+#include "access.h"
+#include "commands.h"
+#include "web.h"
+
+#define APPLY_DELAY_MS 500
+#define STEP_MS 250
+#define AP_CHANNEL 1
+#define AP_CLIENTS 3
 
 static const char *TAG = "wifi";
 
-static wifi_request_t s_on_request;
 static SemaphoreHandle_t s_lock;              // guards the variables below
 static secure_link_t s_link;
-static char s_ssid[WIFI_SSID_MAX + 1];
-static wifi_state_t s_state;
+static bool s_link_open;
+static wifi_settings_t s_settings;
+static bool s_settings_new;
+static uint32_t s_settings_ms;
+static bool s_connected, s_connecting, s_ap_open, s_error;
 static uint8_t s_reason;
 static uint32_t s_ip;                         // network byte order
 
-static bool s_started;                        // used by wifi_apply() only
-static esp_timer_handle_t s_reconnect;
-
-static void hmac_sha256(const uint8_t *key, size_t key_len, const uint8_t *data, size_t len, uint8_t out[32]) {
-    // Fails only on bad arguments; then the tag must not be predictable.
-    if (mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), key, key_len, data, len, out) != 0) {
-        esp_fill_random(out, 32);
-    }
-}
-
-static void random_bytes(uint8_t *out, size_t len) {
-    esp_fill_random(out, len);
+static uint32_t now_ms(void) {
+    return (uint32_t)(esp_timer_get_time() / 1000);
 }
 
 static void lock(void) {
@@ -48,42 +48,10 @@ static void unlock(void) {
     xSemaphoreGive(s_lock);
 }
 
-static void reconnect(void *arg) {
-    lock();
-    bool wanted = s_state == WIFI_STATE_CONNECTING;
-    unlock();
-    if (wanted) {
-        esp_wifi_connect();
-    }
-}
+// ---- UDP ----
 
-static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data) {
-    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
-        esp_wifi_connect();
-    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
-        const wifi_event_sta_disconnected_t *event = data;
-        lock();
-        bool wanted = s_state != WIFI_STATE_OFF;
-        if (wanted) {
-            s_state = WIFI_STATE_CONNECTING;
-        }
-        s_reason = event->reason;
-        s_ip = 0;
-        unlock();
-        if (wanted) {
-            // Keep trying for ever, but not in a tight loop.
-            esp_timer_stop(s_reconnect);
-            esp_timer_start_once(s_reconnect, RECONNECT_US);
-        }
-    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
-        const ip_event_got_ip_t *event = data;
-        lock();
-        if (s_state != WIFI_STATE_OFF) {
-            s_state = WIFI_STATE_CONNECTED;
-            s_ip = event->ip_info.ip.addr;
-        }
-        unlock();
-    }
+static void random_bytes(uint8_t *out, size_t len) {
+    esp_fill_random(out, len);
 }
 
 static void handle_datagram(int sock, const uint8_t *data, size_t len, const struct sockaddr_in *from) {
@@ -91,9 +59,7 @@ static void handle_datagram(int sock, const uint8_t *data, size_t len, const str
     size_t payload_len = 0;
 
     lock();
-    // The key is all zeros until one is set: such a link must accept nothing.
-    sl_result_t result = s_state == WIFI_STATE_OFF ? SL_IGNORE
-        : sl_receive(&s_link, data, len, (uint32_t)(esp_timer_get_time() / 1000), payload, &payload_len);
+    sl_result_t result = s_link_open ? sl_receive(&s_link, data, len, now_ms(), payload, &payload_len) : SL_IGNORE;
     unlock();
 
     if (result == SL_WELCOME) {
@@ -109,13 +75,11 @@ static void handle_datagram(int sock, const uint8_t *data, size_t len, const str
     for (size_t i = 0; i < payload_len; ++i) {
         proto_push(&parser, payload[i]);
         while (proto_next(&parser, &request)) {
-            size_t size = s_on_request(&request, reply);
-            if (size > 0) {
-                lock();
-                size = sl_seal(&s_link, reply, size, out);
-                unlock();
-                sendto(sock, out, size, 0, (const struct sockaddr *)from, sizeof(*from));
-            }
+            size_t size = commands_run(&request, SOURCE_UDP, reply);
+            lock();
+            size = sl_seal(&s_link, reply, size, out);
+            unlock();
+            sendto(sock, out, size, 0, (const struct sockaddr *)from, sizeof(*from));
         }
     }
 }
@@ -147,86 +111,213 @@ static void udp_task(void *arg) {
     }
 }
 
-esp_err_t wifi_init(wifi_request_t on_request) {
-    s_on_request = on_request;
-    s_lock = xSemaphoreCreateMutex();
-    ESP_RETURN_ON_FALSE(s_lock, ESP_ERR_NO_MEM, TAG, "mutex");
-    const esp_timer_create_args_t timer = {.callback = reconnect, .name = "wifi_reconnect"};
-    return esp_timer_create(&timer, &s_reconnect);
+// ---- Driver: used by wifi_task only ----
+
+static bool s_started;
+
+static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data) {
+    lock();
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        const wifi_event_sta_disconnected_t *event = data;
+        s_connected = s_connecting = false;
+        s_ip = 0;
+        if (event->reason != WIFI_REASON_ASSOC_LEAVE) { // that one is our own doing
+            s_reason = event->reason;
+        }
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        const ip_event_got_ip_t *event = data;
+        s_connected = true;
+        s_connecting = false;
+        s_reason = 0;
+        s_ip = event->ip_info.ip.addr;
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
+        s_connected = false;
+        s_ip = 0;
+    }
+    unlock();
 }
 
 // The radio and its memory are only taken once Wi-Fi is wanted.
-static esp_err_t start_driver(void) {
-    static bool initialised;
-    if (!initialised) {
-        ESP_RETURN_ON_ERROR(esp_netif_init(), TAG, "netif");
-        ESP_RETURN_ON_ERROR(esp_event_loop_create_default(), TAG, "event loop");
-        ESP_RETURN_ON_FALSE(esp_netif_create_default_wifi_sta(), ESP_FAIL, TAG, "sta");
-        wifi_init_config_t config = WIFI_INIT_CONFIG_DEFAULT();
-        ESP_RETURN_ON_ERROR(esp_wifi_init(&config), TAG, "init");
-        ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_wifi_event, NULL), TAG, "events");
-        ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_wifi_event, NULL), TAG, "events");
-        // The settings are kept in our own record.
-        ESP_RETURN_ON_ERROR(esp_wifi_set_storage(WIFI_STORAGE_RAM), TAG, "storage");
-        ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "mode");
-        ESP_RETURN_ON_FALSE(xTaskCreate(udp_task, "udp", 5120, NULL, 10, NULL) == pdPASS, ESP_ERR_NO_MEM, TAG, "task");
-        initialised = true;
+static esp_err_t init_driver(void) {
+    static bool done;
+    if (done) {
+        return ESP_OK;
     }
+    ESP_RETURN_ON_ERROR(esp_netif_init(), TAG, "netif");
+    ESP_RETURN_ON_ERROR(esp_event_loop_create_default(), TAG, "event loop");
+    esp_netif_t *station = esp_netif_create_default_wifi_sta();
+    ESP_RETURN_ON_FALSE(station && esp_netif_create_default_wifi_ap(), ESP_FAIL, TAG, "interfaces");
+    esp_netif_set_hostname(station, "robohand"); // many routers then resolve http://robohand
+    wifi_init_config_t config = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_RETURN_ON_ERROR(esp_wifi_init(&config), TAG, "init");
+    ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_event, NULL), TAG, "events");
+    ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, ESP_EVENT_ANY_ID, on_event, NULL), TAG, "events");
+    // The settings are kept in our own record.
+    ESP_RETURN_ON_ERROR(esp_wifi_set_storage(WIFI_STORAGE_RAM), TAG, "storage");
+    ESP_RETURN_ON_FALSE(xTaskCreate(udp_task, "udp", 5120, NULL, 10, NULL) == pdPASS, ESP_ERR_NO_MEM, TAG, "udp");
+    ESP_RETURN_ON_ERROR(web_start(), TAG, "web");
+    done = true;
     return ESP_OK;
 }
 
-esp_err_t wifi_apply(const wifi_settings_t *settings) {
-    bool on = settings->ssid[0] != 0;
-
-    // Off first: the events of leaving the old network must not start a reconnection.
+static esp_err_t set_mode(bool station, bool ap) {
+    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(station && ap ? WIFI_MODE_APSTA : ap ? WIFI_MODE_AP : WIFI_MODE_STA), TAG, "mode");
+    if (ap) {
+        wifi_config_t config = {.ap = {
+            .channel = AP_CHANNEL,
+            .max_connection = AP_CLIENTS,
+            .authmode = WIFI_AUTH_WPA2_PSK,
+        }};
+        char name[WIFI_SSID_MAX + 1];
+        wifi_ap_name(name);
+        config.ap.ssid_len = strlen(name);
+        memcpy(config.ap.ssid, name, config.ap.ssid_len);
+        strlcpy((char *)config.ap.password, access_password(), sizeof(config.ap.password));
+        ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_AP, &config), TAG, "access point");
+    }
     lock();
-    s_state = WIFI_STATE_OFF;
+    s_ap_open = ap;
+    unlock();
+    return ESP_OK;
+}
+
+static esp_err_t apply(const wifi_settings_t *settings, bool ap) {
+    bool station = settings->mode == WIFI_MODE_STATION;
+    lock();
+    s_connected = s_connecting = s_error = false;
     s_reason = 0;
     s_ip = 0;
+    s_link_open = settings->has_key;
+    sl_init(&s_link, settings->key, access_hmac, random_bytes);
     unlock();
-    esp_timer_stop(s_reconnect);
-    if (s_started) {
-        ESP_RETURN_ON_ERROR(esp_wifi_stop(), TAG, "stop");
-        s_started = false;
-    }
 
-    lock();
-    sl_init(&s_link, settings->key, hmac_sha256, random_bytes);
-    strlcpy(s_ssid, settings->ssid, sizeof(s_ssid));
-    unlock();
-    if (!on) {
+    if (settings->mode == WIFI_MODE_OFF) {
+        lock();
+        s_ap_open = false;
+        unlock();
+        if (s_started) {
+            s_started = false;
+            return esp_wifi_stop();
+        }
         return ESP_OK;
     }
 
-    ESP_RETURN_ON_ERROR(start_driver(), TAG, "driver");
-    wifi_config_t config = {0};
-    // Both fields may be filled to the end, without a terminating zero.
-    memcpy(config.sta.ssid, settings->ssid, strlen(settings->ssid));
-    memcpy(config.sta.password, settings->password, strlen(settings->password));
-    config.sta.threshold.authmode = settings->password[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
-    config.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
-    ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &config), TAG, "config");
-
-    lock();
-    s_state = WIFI_STATE_CONNECTING;
-    unlock();
-    ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "start");
-    s_started = true;
+    ESP_RETURN_ON_ERROR(init_driver(), TAG, "driver");
+    if (s_started) {
+        esp_wifi_disconnect();                // fails if there is nothing to leave
+    }
+    ESP_RETURN_ON_ERROR(set_mode(station, ap), TAG, "mode");
+    if (station) {
+        wifi_config_t config = {0};
+        // Both fields may be filled to the end, without a terminating zero.
+        memcpy(config.sta.ssid, settings->ssid, strlen(settings->ssid));
+        memcpy(config.sta.password, settings->password, strlen(settings->password));
+        config.sta.threshold.authmode = settings->password[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+        config.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
+        ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &config), TAG, "station");
+    }
+    if (!s_started) {
+        ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "start");
+        s_started = true;
+    }
     // Power saving holds incoming packets back for 100 ms and more.
     return esp_wifi_set_ps(WIFI_PS_NONE);
 }
 
+static void wifi_task(void *arg) {
+    static wifi_settings_t settings;          // in force
+    wifi_policy_t policy = {0};
+    bool ap = false;
+    while (true) {
+        vTaskDelay(pdMS_TO_TICKS(STEP_MS));
+
+        lock();
+        bool take = s_settings_new && now_ms() - s_settings_ms >= APPLY_DELAY_MS;
+        if (take) {
+            settings = s_settings;
+            s_settings_new = false;
+        }
+        unlock();
+        if (take) {
+            wifi_policy_start(&policy, settings.mode, now_ms());
+            ap = policy.ap;
+            if (apply(&settings, ap) != ESP_OK) {
+                lock();
+                s_error = true;
+                unlock();
+            }
+        }
+
+        lock();
+        bool connected = s_connected, connecting = s_connecting, error = s_error;
+        unlock();
+        if (error || !s_started) {
+            continue;
+        }
+        wifi_sta_list_t clients = {0};
+        if (ap) {
+            esp_wifi_ap_get_sta_list(&clients);
+        }
+        wifi_action_t action = wifi_policy_step(&policy, settings.mode, connected, connecting, clients.num, now_ms());
+        if (policy.ap != ap && set_mode(true, policy.ap) == ESP_OK) {
+            ap = policy.ap;
+        }
+        if (action == WIFI_DO_CONNECT) {
+            lock();
+            s_connecting = true;              // before the call: its events may come at once
+            unlock();
+            if (esp_wifi_connect() != ESP_OK) {
+                lock();
+                s_connecting = false;
+                unlock();
+            }
+        } else if (action == WIFI_DO_ABORT) {
+            esp_wifi_disconnect();
+            lock();
+            s_connecting = false;
+            unlock();
+        }
+    }
+}
+
+void wifi_apply(const wifi_settings_t *settings) {
+    static bool running;
+    if (!running) {
+        s_lock = xSemaphoreCreateMutex();
+        ESP_ERROR_CHECK(s_lock ? ESP_OK : ESP_ERR_NO_MEM);
+    }
+    lock();
+    s_settings = *settings;
+    s_settings_new = true;
+    s_settings_ms = now_ms();
+    unlock();
+    if (!running) {
+        ESP_ERROR_CHECK(xTaskCreate(wifi_task, "wifi_ctl", 4096, NULL, 5, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+        running = true;
+    }
+}
+
 uint8_t wifi_status(uint8_t *out) {
     lock();
-    bool connected = s_state == WIFI_STATE_CONNECTED;
-    out[0] = s_state;
-    out[1] = s_reason;
+    bool connected = s_connected && !s_settings_new;
+    out[0] = s_settings.mode == WIFI_MODE_OFF ? WIFI_STATE_OFF
+        : s_error && !s_settings_new ? WIFI_STATE_ERROR
+        : s_settings.mode == WIFI_MODE_AP_ONLY ? WIFI_STATE_AP_ONLY
+        : connected ? WIFI_STATE_CONNECTED : WIFI_STATE_CONNECTING;
+    out[1] = s_settings_new ? 0 : s_reason;
     memcpy(out + 2, &s_ip, 4);
-    size_t ssid_len = strlen(s_ssid);
-    memcpy(out + 7, s_ssid, ssid_len);
+    out[7] = s_ap_open;
+    size_t ssid_len = strlen(s_settings.ssid);
+    memcpy(out + 8, s_settings.ssid, ssid_len);
     unlock();
 
     wifi_ap_record_t ap;
     out[6] = (connected && esp_wifi_sta_get_ap_info(&ap) == ESP_OK) ? (uint8_t)ap.rssi : 0;
-    return (uint8_t)(7 + ssid_len);
+    return (uint8_t)(8 + ssid_len);
+}
+
+void wifi_ap_name(char *out) {
+    uint8_t mac[6] = {0};
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    snprintf(out, WIFI_SSID_MAX + 1, "RoboHand-%02X%02X", mac[4], mac[5]);
 }

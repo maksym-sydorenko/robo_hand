@@ -40,8 +40,10 @@ namespace HandLink
             }, Environment.TickCount64);
             _session.StateChanged += () => _events.Add(() => StateChanged?.Invoke());
             _session.PoseAdopted += () => _events.Add(() => PoseAdopted?.Invoke());
+            _session.Restarted += () => _events.Add(() => Restarted?.Invoke());
             _session.Refused += (command, status) => _events.Add(() => Refused?.Invoke(command, status));
             _session.WifiChanged += (wifi, isSet) => _events.Add(() => WifiChanged?.Invoke(wifi, isSet));
+            _session.AccessReceived += (name, password) => _events.Add(() => AccessReceived?.Invoke(name, password));
 
             transport.Received += Receive;
             _timer = new Timer(_ => Run(() => _session.Tick(Environment.TickCount64), skipIfBusy: true));
@@ -59,6 +61,9 @@ namespace HandLink
         /// <summary>The hand's own pose was taken over (after connecting or a safe pose).</summary>
         public event Action? PoseAdopted;
 
+        /// <summary>The hand restarted by itself; <see cref="ResetReason"/> says why.</summary>
+        public event Action? Restarted;
+
         /// <summary>The hand refused a command.</summary>
         public event Action<Command, Status>? Refused;
 
@@ -67,6 +72,9 @@ namespace HandLink
         /// settings were taken (true).
         /// </summary>
         public event Action<WifiStatus, bool>? WifiChanged;
+
+        /// <summary>Name and password of the hand's own network, after <see cref="RequestAccess"/>.</summary>
+        public event Action<string, string>? AccessReceived;
 
         /// <summary>The channel broke; the connection has closed.</summary>
         public event Action<Exception>? Failed;
@@ -77,8 +85,17 @@ namespace HandLink
         /// <summary>The hand has stopped answering. The connection keeps trying.</summary>
         public bool Lost { get { lock (_lock) { return _session.Lost; } } }
 
+        /// <summary><see cref="Lost"/>, because somebody with a higher priority controls the hand.</summary>
+        public bool Busy { get { lock (_lock) { return _session.Busy; } } }
+
         /// <summary>Firmware version; null until the hand has answered.</summary>
         public string? Version { get { lock (_lock) { return _session.Version; } } }
+
+        /// <summary>Why the hand last started.</summary>
+        public ResetReason ResetReason { get { lock (_lock) { return _session.ResetReason; } } }
+
+        /// <summary>How many times the hand restarted while connected.</summary>
+        public int Restarts { get { lock (_lock) { return _session.Restarts; } } }
 
         /// <summary>Angle of a servo (from 0), tenths of a degree.</summary>
         public int Target(int servo) { lock (_lock) { return _session.Target(servo); } }
@@ -107,7 +124,16 @@ namespace HandLink
         /// <exception cref="ArgumentException">not a possible name or password</exception>
         public void SetWifi(string ssid, string password, byte[] key) => Run(() => _session.SetWifi(ssid, password, key));
 
-        /// <summary>Make the hand forget its Wi-Fi. Only over USB.</summary>
+        /// <summary>Use only the hand's own network, with this key. Only over USB.</summary>
+        public void SetWifiAccessPoint(byte[] key) => Run(() => _session.SetWifiAccessPoint(key));
+
+        /// <summary>
+        /// Ask for the hand's own network and its password, which is also that of the web page:
+        /// <see cref="AccessReceived"/>. Only over USB.
+        /// </summary>
+        public void RequestAccess() => Run(_session.RequestAccess);
+
+        /// <summary>Turn Wi-Fi off; the hand forgets the network and the key. Only over USB.</summary>
         public void TurnWifiOff() => Run(_session.TurnWifiOff);
 
         /// <summary>Ask for the state of the Wi-Fi: <see cref="WifiChanged"/>.</summary>

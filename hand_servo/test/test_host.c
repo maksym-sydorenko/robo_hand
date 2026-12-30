@@ -119,9 +119,9 @@ static void test_commands(void) {
     bool changed;
 
     proto_frame_t r = call(&h, CMD_GET_INFO, NULL, 0, 0, NULL);
-    CHECK(r.payload[0] == STATUS_OK && r.payload[1] == HAND_SERVOS && r.len == 2 + strlen(HAND_FW_VERSION));
+    CHECK(r.payload[0] == STATUS_OK && r.payload[1] == HAND_SERVOS && r.len == 3 + strlen(HAND_FW_VERSION));
     r = call(&h, CMD_GET_ALL, NULL, 0, 0, NULL);
-    CHECK(r.len == 22 && r.payload[1] == HAND_FLAG_SAFE_POSE && proto_get_u16(r.payload + 2) == 900);
+    CHECK(r.len == 23 && r.payload[1] == HAND_FLAG_SAFE_POSE && proto_get_u16(r.payload + 2) == 900);
 
     CHECK(call(&h, 0x55, NULL, 0, 0, NULL).payload[0] == STATUS_BAD_CMD);
     CHECK(call(&h, CMD_SET_SERVO, (const uint8_t[]){1, 0}, 2, 0, NULL).payload[0] == STATUS_BAD_LENGTH);
@@ -173,6 +173,7 @@ static void test_commands(void) {
 static void test_motion(void) {
     hand_t h;
     new_hand(&h);
+    h.settings.speed = 360;
     uint32_t t = 0xFFFFFF00u; // across the clock wrap
     call(&h, CMD_SET_SERVO, (const uint8_t[]){1, 0, 0}, 3, t, NULL);
     hand_step(&h, t, 20);
@@ -186,6 +187,22 @@ static void test_motion(void) {
     CHECK(!h.safe_pose && h.current[0] == 0);
     hand_step(&h, ++t, 20);
     CHECK(h.safe_pose && h.target[0] == 900 && h.current[0] == 72);
+}
+
+static void test_total_speed(void) {
+    // Tenths of a degree in 20 ms at 90 deg/s, by the number of servos moving.
+    static const int expected[] = {0, 18, 18, 15, 11, 9};
+    for (int n = 1; n <= HAND_SERVOS; ++n) {
+        hand_t h;
+        new_hand(&h);
+        for (int i = 0; i < n; ++i) h.target[i] = i % 2 ? 0 : 1800;
+        hand_step(&h, 0, 20);
+        for (int i = 0; i < HAND_SERVOS; ++i) CHECK(abs(h.current[i] - 900) == (i < n ? expected[n] : 0));
+        // Everything arrives, even at the lowest speed.
+        h.settings.speed = HAND_SPEED_MIN;
+        for (int k = 0; k < 1000; ++k) hand_step(&h, 0, 20);
+        CHECK(memcmp(h.current, h.target, sizeof(h.current)) == 0);
+    }
 }
 
 static void test_settings(void) {
@@ -306,22 +323,70 @@ static void test_secure_link(void) {
 static void test_wifi_settings(void) {
     wifi_settings_t s;
     uint8_t p[PROTO_MAX_PAYLOAD] = {0};
-    CHECK(wifi_settings_parse(p, 1, &s) && s.ssid[0] == 0);
-    CHECK(!wifi_settings_parse(p, 0, &s) && !wifi_settings_parse(p, 5, &s));
-    // The longest: 32 + 63 characters.
-    p[0] = 32; memset(p + 1, 's', 32);
-    p[33] = 63; memset(p + 34, 'p', 63);
-    memset(p + 97, 0x77, 16);
-    CHECK(wifi_settings_parse(p, 113, &s) && strlen(s.ssid) == 32 && strlen(s.password) == 63 && s.key[15] == 0x77);
-    for (int len = 1; len < 128; ++len) CHECK(len == 113 || !wifi_settings_parse(p, (uint8_t)len, &s));
-    p[33] = 7;
-    CHECK(!wifi_settings_parse(p, 1 + 32 + 1 + 7 + 16, &s)); // password too short
-    p[33] = 0;
-    CHECK(wifi_settings_parse(p, 1 + 32 + 1 + 16, &s) && s.password[0] == 0); // open network
-    p[33] = 63; p[5] = 0;
-    CHECK(!wifi_settings_parse(p, 113, &s));
-    p[0] = 33; p[5] = 's';
-    CHECK(!wifi_settings_parse(p, 114, &s));
+    CHECK(!wifi_settings_parse(p, 0, &s));
+    CHECK(wifi_settings_parse(p, 1, &s) && s.mode == WIFI_MODE_OFF && !s.has_key);
+    CHECK(!wifi_settings_parse(p, 17, &s));                        // off takes no key
+    p[0] = WIFI_MODE_AP_ONLY;
+    CHECK(wifi_settings_parse(p, 1, &s) && !s.has_key);
+    CHECK(wifi_settings_parse(p, 17, &s) && s.has_key);
+    CHECK(!wifi_settings_parse(p, 16, &s));
+
+    // The longest: 32 + 63 characters and the key.
+    p[0] = WIFI_MODE_STATION;
+    p[1] = 32; memset(p + 2, 's', 32);
+    p[34] = 63; memset(p + 35, 'p', 63);
+    memset(p + 98, 0x77, 16);
+    CHECK(wifi_settings_parse(p, 114, &s) && strlen(s.ssid) == 32 && strlen(s.password) == 63 && s.has_key && s.key[15] == 0x77);
+    CHECK(wifi_settings_parse(p, 98, &s) && !s.has_key);
+    for (int len = 1; len < 128; ++len) CHECK(len == 114 || len == 98 || !wifi_settings_parse(p, (uint8_t)len, &s));
+    p[34] = 7;
+    CHECK(!wifi_settings_parse(p, 42, &s));                        // password too short
+    p[34] = 0;
+    CHECK(wifi_settings_parse(p, 35, &s) && s.password[0] == 0);   // open network
+    p[34] = 63; p[5] = 0;
+    CHECK(!wifi_settings_parse(p, 98, &s));
+    p[1] = 33; p[5] = 's';
+    CHECK(!wifi_settings_parse(p, 99, &s));
+    p[1] = 0;
+    CHECK(!wifi_settings_parse(p, 3, &s));
+    p[0] = 3;
+    CHECK(!wifi_settings_parse(p, 1, &s));
+    memset(&s, 0xFF, sizeof(s));
+    CHECK(!wifi_settings_valid(&s));
+}
+
+static void test_wifi_policy(void) {
+    const uint8_t st = WIFI_MODE_STATION;
+    wifi_policy_t p = {0};
+    uint32_t t = 0xFFFFF000u; // across the clock wrap
+    wifi_policy_start(&p, st, t);
+    CHECK(wifi_policy_step(&p, st, false, false, 0, t) == WIFI_DO_CONNECT && !p.ap);
+    CHECK(wifi_policy_step(&p, st, false, true, 0, t + 5000) == WIFI_DO_NOTHING);
+    CHECK(wifi_policy_step(&p, st, false, true, 0, t + 20000) == WIFI_DO_ABORT);
+    CHECK(wifi_policy_step(&p, st, false, false, 0, t + 22000) == WIFI_DO_NOTHING);
+    CHECK(wifi_policy_step(&p, st, false, false, 0, t + 23000) == WIFI_DO_CONNECT && !p.ap);
+    wifi_policy_step(&p, st, false, true, 0, t + 30000);
+    CHECK(p.ap);
+    // Somebody is in the own network: attempts are rare.
+    wifi_policy_step(&p, st, false, true, 1, t += 43000);
+    CHECK(wifi_policy_step(&p, st, false, false, 1, t + 59000) == WIFI_DO_NOTHING);
+    CHECK(wifi_policy_step(&p, st, false, false, 1, t + 60000) == WIFI_DO_CONNECT);
+    // Connected: the own network closes a minute after the last one has left.
+    wifi_policy_step(&p, st, true, false, 1, t += 70000);
+    wifi_policy_step(&p, st, true, false, 0, t + 59000);
+    CHECK(p.ap);
+    wifi_policy_step(&p, st, true, false, 0, t + 60000);
+    CHECK(!p.ap);
+    // Lost again: tried at once, the own network only after 30 s.
+    CHECK(wifi_policy_step(&p, st, false, false, 0, t += 63000) == WIFI_DO_CONNECT && !p.ap);
+    // Changed from the web page: the page's network stays.
+    p.ap = true;
+    wifi_policy_start(&p, st, t);
+    CHECK(p.ap && wifi_policy_step(&p, st, false, false, 1, t) == WIFI_DO_CONNECT);
+    wifi_policy_start(&p, WIFI_MODE_OFF, t);
+    CHECK(!p.ap);
+    wifi_policy_start(&p, WIFI_MODE_AP_ONLY, t);
+    CHECK(p.ap && wifi_policy_step(&p, WIFI_MODE_AP_ONLY, false, false, 0, t + 99999) == WIFI_DO_NOTHING && p.ap);
 }
 
 int main(void) {
@@ -330,10 +395,12 @@ int main(void) {
     test_noise();
     test_commands();
     test_motion();
+    test_total_speed();
     test_settings();
     test_secure_vectors();
     test_secure_link();
     test_wifi_settings();
+    test_wifi_policy();
     printf(s_failed ? "%d FAILED\n" : "all passed\n", s_failed);
     return s_failed != 0;
 }

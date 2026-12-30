@@ -49,10 +49,10 @@ namespace HandLink.Tests
                 {
                     byte[] data = (Command)p.Cmd switch
                     {
-                        Command.GetInfo => "\0\u0005v2.0"u8.ToArray(),
+                        Command.GetInfo => "\0\u0005\u0001v2.0"u8.ToArray(),
                         Command.GetCalibration => new byte[] { 0, p.Payload[0], 0, 0, 0x08, 0x07 },
                         Command.GetAll => new byte[] { 0, 0 }.Concat(Enumerable.Range(0, 10)
-                            .SelectMany(i => BitConverter.GetBytes((ushort)(i < 2 ? Angle : 900)))).ToArray(),
+                            .SelectMany(i => BitConverter.GetBytes((ushort)(i < 2 ? Angle : 900)))).Append((byte)7).ToArray(),
                         _ => new byte[] { 0 },
                     };
                     if ((Command)p.Cmd == Command.SetAll) Angle = BitConverter.ToUInt16(p.Payload, 0);

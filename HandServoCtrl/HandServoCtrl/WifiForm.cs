@@ -13,6 +13,10 @@ namespace HandServoCtrl
         private readonly TextBox _ssid = new();
         private readonly TextBox _password = new() { UseSystemPasswordChar = true };
         private readonly Label _status = new() { Dock = DockStyle.Fill };
+        private readonly TextBox _access = new()
+        {
+            Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, BorderStyle = BorderStyle.None,
+        };
         private readonly System.Windows.Forms.Timer _timer = new() { Interval = 1000 };
         private byte[]? _newKey;
         private bool _turningOff;
@@ -29,17 +33,20 @@ namespace HandServoCtrl
 
             // Sizes follow the font, and with it the screen's scale.
             _ssid.Width = _password.Width = 18 * Font.Height;
-            _status.Height = 5 * Font.Height;
+            _status.Height = 4 * Font.Height;
+            _access.Height = 5 * Font.Height;
 
             var connect = new Button { Text = "Connect", AutoSize = true };
+            var own = new Button { Text = "Own network only", AutoSize = true };
             var off = new Button { Text = "Turn off", AutoSize = true };
             var close = new Button { Text = "Close", AutoSize = true, DialogResult = DialogResult.Cancel };
             connect.Click += (_, _) => ConnectHand();
+            own.Click += (_, _) => UseAccessPoint();
             off.Click += (_, _) => TurnOff();
             var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.RightToLeft };
-            buttons.Controls.AddRange(new Control[] { close, off, connect });
+            buttons.Controls.AddRange(new Control[] { close, off, own, connect });
 
-            var table = new TableLayoutPanel { AutoSize = true, ColumnCount = 2, RowCount = 4, Padding = new Padding(8) };
+            var table = new TableLayoutPanel { AutoSize = true, ColumnCount = 2, RowCount = 5, Padding = new Padding(8) };
             table.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             table.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             table.Controls.Add(new Label { Text = "Network (2.4 GHz)", AutoSize = true, Anchor = AnchorStyles.Left }, 0, 0);
@@ -48,18 +55,22 @@ namespace HandServoCtrl
             table.Controls.Add(_password, 1, 1);
             table.Controls.Add(_status, 0, 2);
             table.SetColumnSpan(_status, 2);
-            table.Controls.Add(buttons, 0, 3);
+            table.Controls.Add(_access, 0, 3);
+            table.SetColumnSpan(_access, 2);
+            table.Controls.Add(buttons, 0, 4);
             table.SetColumnSpan(buttons, 2);
             Controls.Add(table);
             AcceptButton = connect;
             CancelButton = close;
 
             hand.WifiChanged += ShowStatus;
+            hand.AccessReceived += ShowAccess;
             hand.Refused += ShowRefusal;
             hand.Failed += OnFailed;
             _timer.Tick += (_, _) => hand.RequestWifi();
             _timer.Start();
             hand.RequestWifi();
+            hand.RequestAccess();
         }
 
         protected override void Dispose(bool disposing)
@@ -67,6 +78,7 @@ namespace HandServoCtrl
             if (disposing)
             {
                 _hand.WifiChanged -= ShowStatus;
+                _hand.AccessReceived -= ShowAccess;
                 _hand.Refused -= ShowRefusal;
                 _hand.Failed -= OnFailed;
                 _timer.Dispose();
@@ -90,6 +102,18 @@ namespace HandServoCtrl
             _turningOff = false;
             _status.Text = "Sending...";
         }
+
+        private void UseAccessPoint()
+        {
+            _newKey = UdpTransport.CreateKey();
+            _turningOff = false;
+            _hand.SetWifiAccessPoint(_newKey);
+            _status.Text = "Sending...";
+        }
+
+        private void ShowAccess(string name, string password) => _access.Text =
+            $"Phone or browser: the page is http://<address of the hand>, password {password}\r\n" +
+            $"Without the network the hand opens its own after 30 s: {name}, the same password, page http://192.168.4.1";
 
         private void TurnOff()
         {

@@ -17,10 +17,13 @@ namespace HandLink
         public const int LostMs = 1000;
 
         private const byte FlagSafePose = 0x01;
+        private const byte ModeOff = 0, ModeAccessPoint = 1, ModeStation = 2;
 
         private readonly Action<Packet> _send;
         private readonly int[] _target = new int[Servos];
         private readonly (int Open, int Closed)?[] _calibration = new (int, int)?[Servos];
+        private int _boot = -1;
+        private bool _restarted;
         private byte _seq;
         private byte _pollSeq;
         private bool _pollCurrent;
@@ -38,17 +41,29 @@ namespace HandLink
         /// <summary>Firmware version; null until the hand has answered.</summary>
         public string? Version { get; private set; }
 
+        /// <summary>Why the hand last started.</summary>
+        public ResetReason ResetReason { get; private set; }
+
+        /// <summary>How many times the hand restarted while this session was open.</summary>
+        public int Restarts { get; private set; }
+
         /// <summary>The hand answers, and its calibration and pose are known: angles may be set.</summary>
         public bool Ready { get; private set; }
 
         /// <summary>No reply for <see cref="LostMs"/>.</summary>
         public bool Lost { get; private set; }
 
+        /// <summary>The last answer was that somebody with a higher priority controls the hand.</summary>
+        public bool Busy { get; private set; }
+
         /// <summary><see cref="Ready"/>, <see cref="Lost"/>, <see cref="Version"/> or the calibration changed.</summary>
         public event Action? StateChanged;
 
         /// <summary>The hand's own pose was taken over (after connecting or a safe pose).</summary>
         public event Action? PoseAdopted;
+
+        /// <summary>The hand restarted by itself; <see cref="ResetReason"/> says why.</summary>
+        public event Action? Restarted;
 
         /// <summary>The hand refused a command.</summary>
         public event Action<Command, Status>? Refused;
@@ -58,6 +73,9 @@ namespace HandLink
         /// settings were taken (true).
         /// </summary>
         public event Action<WifiStatus, bool>? WifiChanged;
+
+        /// <summary>Name and password of the hand's own network, after <see cref="RequestAccess"/>.</summary>
+        public event Action<string, string>? AccessReceived;
 
         /// <summary>Angle of a servo (from 0), tenths of a degree.</summary>
         public int Target(int servo) => _target[servo];
@@ -115,7 +133,7 @@ namespace HandLink
             {
                 throw new ArgumentException($"The key must have {UdpTransport.KeySize} bytes");
             }
-            var payload = new List<byte> { (byte)name.Length };
+            var payload = new List<byte> { ModeStation, (byte)name.Length };
             payload.AddRange(name);
             payload.Add((byte)pass.Length);
             payload.AddRange(pass);
@@ -123,8 +141,21 @@ namespace HandLink
             Send(Command.SetWifi, payload.ToArray());
         }
 
-        /// <summary>Make the hand forget its Wi-Fi. Only over USB.</summary>
-        public void TurnWifiOff() => Send(Command.SetWifi, 0);
+        /// <summary>Use only the hand's own network, with this key. Only over USB.</summary>
+        public void SetWifiAccessPoint(byte[] key)
+        {
+            if (key.Length != UdpTransport.KeySize)
+            {
+                throw new ArgumentException($"The key must have {UdpTransport.KeySize} bytes");
+            }
+            Send(Command.SetWifi, key.Prepend(ModeAccessPoint).ToArray());
+        }
+
+        /// <summary>Turn Wi-Fi off; the hand forgets the network and the key. Only over USB.</summary>
+        public void TurnWifiOff() => Send(Command.SetWifi, ModeOff);
+
+        /// <summary>Ask for the hand's own network and its password: <see cref="AccessReceived"/>. Only over USB.</summary>
+        public void RequestAccess() => Send(Command.GetAccess);
 
         /// <summary>Ask for the state of the Wi-Fi: <see cref="WifiChanged"/>.</summary>
         public void RequestWifi() => Send(Command.GetWifi);
@@ -180,6 +211,12 @@ namespace HandLink
             {
                 return;
             }
+            if (packet.Payload[0] == (byte)Status.Busy)
+            {
+                Busy = true;
+                return; // no contact, as far as control goes
+            }
+            Busy = false;
             _lastReply = nowMs;
             if (Lost)
             {
@@ -201,9 +238,16 @@ namespace HandLink
 
             switch (command)
             {
-                case Command.GetInfo when data.Length >= 1:
-                    Version = Encoding.ASCII.GetString(data[1..]);
+                case Command.GetInfo when data.Length >= 2:
+                    ResetReason = (ResetReason)data[1];
+                    Version = Encoding.ASCII.GetString(data[2..]);
                     UpdateReady(true);
+                    if (_restarted)
+                    {
+                        _restarted = false;
+                        Restarts++;
+                        Restarted?.Invoke();
+                    }
                     break;
                 case Command.GetCalibration or Command.SetCalibration when data.Length == 5 && data[0] is >= 1 and <= Servos:
                     int servo = data[0] - 1;
@@ -213,8 +257,12 @@ namespace HandLink
                     _target[servo] = Math.Clamp(_target[servo], bounds.Min, bounds.Max);
                     UpdateReady(true);
                     break;
-                case Command.GetAll when data.Length == 1 + 4 * Servos:
+                case Command.GetAll when data.Length == 2 + 4 * Servos:
+                    NoticeRestart(data[^1]);
                     ReceivePose(packet.Seq, data);
+                    break;
+                case Command.GetAccess when data.Length > 1 && data.Length > 1 + data[0]:
+                    AccessReceived?.Invoke(Encoding.UTF8.GetString(data.Slice(1, data[0])), Encoding.ASCII.GetString(data[(1 + data[0])..]));
                     break;
                 case Command.GetWifi or Command.SetWifi:
                     if (WifiStatus.Parse(data) is WifiStatus wifi)
@@ -223,6 +271,19 @@ namespace HandLink
                     }
                     break;
             }
+        }
+
+        private void NoticeRestart(byte boot)
+        {
+            if (_boot >= 0 && boot != _boot)
+            {
+                // It stands in the safe pose now: take that over, and ask why it restarted.
+                _restarted = true;
+                _synced = _dirty = false;
+                Version = null;
+                UpdateReady(true);
+            }
+            _boot = boot;
         }
 
         private void ReceivePose(byte seq, ReadOnlySpan<byte> data)

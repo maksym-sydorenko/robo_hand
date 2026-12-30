@@ -7,7 +7,7 @@
 
 #include "protocol.h"
 
-#define HAND_FW_VERSION "v2.0"
+#define HAND_FW_VERSION "v2.2"
 #define HAND_SERVOS 5
 
 // Angles are in tenths of a degree, 0..1800; 900 is the middle.
@@ -17,7 +17,10 @@
 
 #define HAND_SPEED_MIN 10         // degrees per second
 #define HAND_SPEED_MAX 1000
-#define HAND_SPEED_DEFAULT 360
+#define HAND_SPEED_DEFAULT 90      // faster moves draw more current than USB can give
+// All servos together move at most this many times the speed of one, in percent: they share
+// one supply. Two may move at full speed; five slow down to half of it.
+#define HAND_TOTAL_SPEED_PERCENT 250
 #define HAND_TIMEOUT_MIN 200      // ms without a valid frame before the safe pose
 #define HAND_TIMEOUT_MAX 60000
 #define HAND_TIMEOUT_DEFAULT 1000
@@ -32,8 +35,9 @@ typedef enum {
     CMD_GET_CALIBRATION = 0x06,
     CMD_SET_CONFIG = 0x07,
     CMD_GET_CONFIG = 0x08,
-    CMD_SET_WIFI = 0x10,          // handled outside hand.c
+    CMD_SET_WIFI = 0x10,          // from here on: commands.c
     CMD_GET_WIFI = 0x11,
+    CMD_GET_ACCESS = 0x12,
     CMD_REPLY = 0x80,             // set in replies
 } hand_cmd_t;
 
@@ -43,8 +47,8 @@ typedef enum {
     STATUS_BAD_LENGTH = 2,
     STATUS_BAD_VALUE = 3,
     STATUS_STORAGE = 4,           // applied, but not saved to flash
-    STATUS_NOT_ALLOWED = 5,       // only over USB
-    STATUS_FAILED = 6,            // the hardware reported an error
+    STATUS_NOT_ALLOWED = 5,       // not over this transport
+    STATUS_BUSY = 6,              // somebody with a higher priority controls the hand
 } hand_status_t;
 
 // GET_ALL flag: no angle was set since boot or since the link was lost.
@@ -66,6 +70,8 @@ typedef struct {
     uint16_t current[HAND_SERVOS]; // commanded position on the way to the target
     uint32_t last_frame_ms;
     bool safe_pose;
+    uint8_t boot;                 // changes with every start, so that clients notice one
+    uint8_t reset_reason;         // of the last start, esp_reset_reason_t
 } hand_t;
 
 void hand_default_settings(hand_settings_t *settings);

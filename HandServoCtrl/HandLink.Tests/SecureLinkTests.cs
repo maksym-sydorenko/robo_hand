@@ -62,17 +62,26 @@ namespace HandLink.Tests
             var sent = new List<Packet>();
             var session = new HandSession(sent.Add, 0);
             session.SetWifi("ab", "password", Key);
-            byte[] expected = new byte[] { 2, (byte)'a', (byte)'b', 8 }.Concat("password"u8.ToArray()).Concat(Key).ToArray();
+            byte[] expected = new byte[] { 2, 2, (byte)'a', (byte)'b', 8 }.Concat("password"u8.ToArray()).Concat(Key).ToArray();
             Assert.Equal(expected, sent.Single().Payload);
             session.SetWifi(new string('s', 32), new string('p', 63), Key);
             Assert.True(sent[1].ToBytes().Length > 64);
             Assert.Throws<ArgumentException>(() => session.SetWifi("", "", Key));
             Assert.Throws<ArgumentException>(() => session.SetWifi("ab", "short", Key));
 
+            session.SetWifiAccessPoint(Key);
+            Assert.Equal(Key.Prepend((byte)1), sent[^1].Payload);
+            session.TurnWifiOff();
+            Assert.Equal(new byte[] { 0 }, sent[^1].Payload);
+            (string, string) access = default;
+            session.AccessReceived += (name, password) => access = (name, password);
+            session.Receive(new Packet(0x92, 0, new byte[] { 0, 2, (byte)'R', (byte)'H', (byte)'p', (byte)'w' }), 0);
+            Assert.Equal(("RH", "pw"), access);
+
             WifiStatus? status = null;
             session.WifiChanged += (s, isSet) => status = isSet ? s : null;
-            session.Receive(new Packet(0x90, 0, new byte[] { 0, 2, 0, 192, 168, 1, 7, 0xC4, (byte)'a', (byte)'b' }), 0);
-            Assert.Equal(new WifiStatus(WifiState.Connected, 0, IPAddress.Parse("192.168.1.7"), -60, "ab"), status);
+            session.Receive(new Packet(0x90, 0, new byte[] { 0, 2, 0, 192, 168, 1, 7, 0xC4, 1, (byte)'a', (byte)'b' }), 0);
+            Assert.Equal(new WifiStatus(WifiState.Connected, 0, IPAddress.Parse("192.168.1.7"), -60, true, "ab"), status);
         }
 
         /// <summary>The hand's side of the link on the loopback; restarting forgets the session.</summary>
@@ -115,10 +124,10 @@ namespace HandLink.Tests
                             if (p.Cmd == (byte)Command.SetAll) Angle = BitConverter.ToUInt16(p.Payload, 0);
                             byte[] reply = (Command)p.Cmd switch
                             {
-                                Command.GetInfo => "\0\u0005v2.0"u8.ToArray(),
+                                Command.GetInfo => "\0\u0005\u0001v2.0"u8.ToArray(),
                                 Command.GetCalibration => new byte[] { 0, p.Payload[0], 0, 0, 0x08, 0x07 },
                                 Command.GetAll => new byte[] { 0, 0 }.Concat(Enumerable.Range(0, 10)
-                                    .SelectMany(i => BitConverter.GetBytes((ushort)(i < 2 ? Angle : 900)))).ToArray(),
+                                    .SelectMany(i => BitConverter.GetBytes((ushort)(i < 2 ? Angle : 900)))).Append((byte)7).ToArray(),
                                 _ => new byte[] { 0 },
                             };
                             byte[] frame = new Packet((byte)(p.Cmd | Packet.ReplyFlag), p.Seq, reply).ToBytes();

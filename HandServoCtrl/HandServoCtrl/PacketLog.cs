@@ -30,9 +30,9 @@ namespace HandServoCtrl
             {
                 return;
             }
-            if (packet.Cmd == (byte)Command.SetWifi)
+            if (packet.Cmd is (byte)Command.SetWifi or ((byte)Command.GetAccess | Packet.ReplyFlag))
             {
-                Lines.TryAdd(">>> SetWifi (password and key not shown)");
+                Lines.TryAdd(sent ? ">>> SetWifi (secrets not shown)" : "<<< GetAccess (secrets not shown)");
                 return;
             }
             Lines.TryAdd((sent ? ">>> " : "<<< ") + BitConverter.ToString(packet.ToBytes()).Replace('-', ' '));

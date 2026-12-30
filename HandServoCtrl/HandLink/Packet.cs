@@ -16,6 +16,7 @@ namespace HandLink
         GetConfig = 0x08,
         SetWifi = 0x10,
         GetWifi = 0x11,
+        GetAccess = 0x12,
     }
 
     /// <summary>First payload byte of every reply.</summary>
@@ -27,10 +28,26 @@ namespace HandLink
         BadValue = 3,
         /// <summary>Applied, but not saved to flash.</summary>
         Storage = 4,
-        /// <summary>Only over USB.</summary>
+        /// <summary>Not over this transport.</summary>
         NotAllowed = 5,
-        /// <summary>The hardware reported an error.</summary>
-        Failed = 6,
+        /// <summary>Somebody with a higher priority controls the hand.</summary>
+        Busy = 6,
+    }
+
+    /// <summary>Why the hand started: esp_reset_reason_t of ESP-IDF.</summary>
+    public enum ResetReason : byte
+    {
+        Unknown = 0,
+        PowerOn = 1,
+        External = 2,
+        Software = 3,
+        Panic = 4,
+        InterruptWatchdog = 5,
+        TaskWatchdog = 6,
+        Watchdog = 7,
+        DeepSleep = 8,
+        /// <summary>The supply voltage dropped.</summary>
+        Brownout = 9,
     }
 
     /// <summary>

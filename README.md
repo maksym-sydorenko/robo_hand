@@ -50,6 +50,11 @@ To calibrate a finger, right-click its slider and choose *Reset calibration*, th
 and mark where the finger is open and where it is closed. The hand keeps this in flash.
 Calibrate again if the string slips.
 
+### Power
+Five servos can draw several amperes, more than USB gives. If the application says that the supply
+voltage dropped, the ESP32 is restarting: give the servos a 5 V supply of their own (3-5 A) with a
+common ground. The speed limit of 90 °/s keeps the current low until then.
+
 ### Wi-Fi
 1. Connect over USB and open *Wi-Fi setup*. Enter the network (2.4 GHz) and its password, press *Connect*
    and wait for "Connected".
@@ -57,6 +62,15 @@ Calibrate again if the string slips.
    ESP32 has another power supply.
 
 Only the PC it was set up from can control the hand over Wi-Fi; setting it up again gives a new key.
+
+### Phone or browser
+The hand serves a web page for manual control, calibration and Wi-Fi. *Wi-Fi setup* shows its password.
+- In your network: open the address that *Wi-Fi setup* shows.
+- Without a network: join the hand's own one, `RoboHand-XXXX`, with the same password and open
+  `http://192.168.4.1`. It opens 30 s after the network is lost, or at once with *Own network only*.
+
+USB has priority over the PC on Wi-Fi, and that over the web page: disconnect the PC application first.
+The page uses plain HTTP: do not make it reachable from the internet.
 
 ---
 

@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Robo Hand</title>
+<style>
+:root { color-scheme: light dark; --bg: #f3f5f4; --card: #fff; --text: #17211c; --soft: #5d6b64; --line: #d7dedb; --accent: #12804a; --warn: #a65300; }
+@media (prefers-color-scheme: dark) { :root { --bg: #121614; --card: #1c2220; --text: #e8eeeb; --soft: #9aa8a1; --line: #333d39; --accent: #3fc983; --warn: #f0a45a; } }
+* { box-sizing: border-box; }
+body { margin: 0 auto; max-width: 34rem; padding: 1rem; background: var(--bg); color: var(--text); font: 1rem/1.4 system-ui, sans-serif; }
+h1 { font-size: 1.25rem; margin: 0; }
+h2 { font-size: 1rem; margin: 0 0 .5rem; }
+#status { margin: .1rem 0 1rem; color: var(--soft); min-height: 1.4em; }
+#status.warn { color: var(--warn); }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: .75rem; padding: .9rem; margin-bottom: .9rem; }
+.row { display: flex; gap: .5rem; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+.finger + .finger { border-top: 1px solid var(--line); margin-top: .6rem; padding-top: .6rem; }
+.value { color: var(--soft); font-variant-numeric: tabular-nums; margin-left: auto; }
+input[type=range] { width: 100%; height: 2.5rem; margin: 0; accent-color: var(--accent); touch-action: pan-y; }
+input[type=text], input[type=password] { width: 100%; padding: .6rem; font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: .5rem; margin: .2rem 0 .6rem; }
+button { font: inherit; padding: .55rem .9rem; border-radius: .5rem; border: 1px solid var(--line); background: var(--card); color: inherit; }
+button.main { background: var(--accent); border-color: var(--accent); color: var(--card); }
+button.wide { flex: 1; }
+button.small { padding: .25rem .6rem; font-size: .9rem; }
+button:disabled, input:disabled { opacity: .45; }
+.calib { margin-top: .4rem; }
+p { margin: .4rem 0; color: var(--soft); font-size: .92rem; }
+summary { cursor: pointer; }
+details[open] summary { margin-bottom: .6rem; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<h1>Robo Hand</h1>
+<div id="status" role="status"></div>
+
+<form id="login" class="card" hidden>
+  <label><span data-t="password"></span><input id="password" type="password" autocomplete="current-password" autocapitalize="off"></label>
+  <p data-t="passwordHint"></p>
+  <button class="main" data-t="enter"></button>
+</form>
+
+<div id="control" hidden>
+  <div class="card row">
+    <button id="openAll" class="wide" data-t="openAll"></button>
+    <button id="closeAll" class="wide" data-t="closeAll"></button>
+    <p id="allHint" data-t="allHint"></p>
+  </div>
+  <div id="fingers" class="card"></div>
+  <details class="card">
+    <summary>Wi-Fi</summary>
+    <p id="wifiState"></p>
+    <form id="wifi">
+      <label><span data-t="network"></span><input id="ssid" type="text" autocapitalize="off" autocomplete="off"></label>
+      <label><span data-t="password"></span><input id="wifiPassword" type="password" autocomplete="off"></label>
+      <div class="row">
+        <button class="main" data-t="join"></button>
+        <button id="apOnly" type="button" data-t="apOnly"></button>
+      </div>
+    </form>
+    <p data-t="wifiHint"></p>
+  </details>
+</div>
+
+<script>
+'use strict';
+const TEXT = {
+  en: {
+    password: 'Password', enter: 'Connect', passwordHint: 'The PC application shows it over USB: Wi-Fi setup.',
+    openAll: 'Open hand', closeAll: 'Close hand', allHint: 'For calibrated fingers only.', finger: 'Finger', calibrate: 'Calibrate',
+    openHere: 'Open here', closedHere: 'Closed here', reset: 'Reset',
+    calibHint: 'Reset, move the finger and mark where it is open and where it is closed.', other: 'Now mark the other position.',
+    same: 'Both positions are the same. Mark them again.',
+    connecting: 'Connecting...', ready: 'Connected, firmware ', busy: 'Controlled by the PC now', lost: 'No connection, trying again...',
+    wrong: 'Wrong password', network: 'Network (2.4 GHz)', join: 'Join', apOnly: 'Only its own network',
+    wifiHint: 'If the network is not there, the hand opens its own one after 30 s.',
+    w0: 'Off', w1: 'Joining ', w2: 'In the network ', w3: 'Only its own network is open', w4: 'Wi-Fi did not start',
+    noNetwork: 'no such network', refused: 'refused, check the password', reason: 'failed, reason ',
+    badSsid: 'The name must have 1 to 32 characters', badPassword: 'The password must have 8 to 63 characters, or none',
+    refusedBy: 'The hand refused: ', restarted: 'The hand restarted: ', brownout: 'the supply voltage dropped', powerOn: 'power was off', otherReason: 'reason ' },
+  uk: {
+    password: 'Пароль', enter: 'Підключитися', passwordHint: 'Його показує ПК-програма через USB: Wi-Fi setup.',
+    openAll: 'Розкрити', closeAll: 'Стиснути', allHint: 'Лише для відкаліброваних пальців.', finger: 'Палець', calibrate: 'Калібрувати',
+    openHere: 'Тут розігнутий', closedHere: 'Тут зігнутий', reset: 'Скинути',
+    calibHint: 'Скинь, рухай палець і познач, де він розігнутий, а де зігнутий.', other: 'Тепер познач друге положення.',
+    same: 'Обидва положення однакові. Познач їх ще раз.',
+    connecting: 'Підключення...', ready: 'Підключено, прошивка ', busy: 'Зараз керує ПК', lost: "Немає зв'язку, пробую знову...",
+    wrong: 'Неправильний пароль', network: 'Мережа (2,4 ГГц)', join: 'Підключити', apOnly: 'Лише власна мережа',
+    wifiHint: 'Якщо мережі немає, через 30 с рука відкриє власну.',
+    w0: 'Вимкнено', w1: 'Підключається до ', w2: 'У мережі ', w3: 'Відкрито лише власну мережу', w4: 'Wi-Fi не запустився',
+    noNetwork: 'такої мережі немає', refused: 'відмова, перевір пароль', reason: 'не вдалося, причина ',
+    badSsid: 'Назва має містити від 1 до 32 символів', badPassword: 'Пароль має містити від 8 до 63 символів або бути порожнім',
+    refusedBy: 'Рука відмовила: ', restarted: 'Рука перезавантажилася: ', brownout: 'просіло живлення', powerOn: 'зникало живлення', otherReason: 'причина ' },
+};
+const lang = (navigator.language || '').startsWith('uk') ? 'uk' : 'en';
+const t = TEXT[lang];
+const $ = id => document.getElementById(id);
+document.documentElement.lang = lang;
+for (const e of document.querySelectorAll('[data-t]')) e.textContent = t[e.dataset.t];
+
+// ---- Protocol v2 (PROTOCOL.md) ----
+const GET_INFO = 0, SET_ALL = 3, GET_ALL = 4, SET_CALIBRATION = 5, GET_CALIBRATION = 6, SET_WIFI = 0x10, GET_WIFI = 0x11;
+const SERVOS = 5, ANGLE_MAX = 1800, STATUS_STORAGE = 4, STATUS_BUSY = 6;
+
+function crc16(d) {
+  let crc = 0xFFFF;
+  for (const b of d) {
+    crc ^= b << 8;
+    for (let i = 0; i < 8; i++) crc = (crc & 0x8000 ? (crc << 1) ^ 0x1021 : crc << 1) & 0xFFFF;
+  }
+  return crc;
+}
+function encode(cmd, seq, payload) {
+  const body = [cmd, seq, payload.length, ...payload], crc = crc16(body);
+  return new Uint8Array([0xFE, 0xA2, ...body, crc & 255, crc >> 8]);
+}
+function decode(d) {
+  if (d.length < 7 || d[0] !== 0xFE || d[1] !== 0xA2 || d.length !== d[4] + 7) return null;
+  const n = d.length - 2;
+  return crc16(d.subarray(2, n)) === (d[n] | d[n + 1] << 8) ? { cmd: d[2] & 0x7F, seq: d[3], status: d[5], data: d.subarray(6, n) } : null;
+}
+
+// The browser's own SHA-256 is not available to pages without HTTPS.
+function sha256(data) {
+  const k = [], h = [];
+  const frac = x => (x - Math.floor(x)) * 0x100000000 | 0;
+  for (let n = 2; k.length < 64; n++) {
+    let prime = true;
+    for (let i = 2; i * i <= n; i++) if (n % i === 0) { prime = false; break; }
+    if (prime) { if (h.length < 8) h.push(frac(Math.sqrt(n))); k.push(frac(Math.cbrt(n))); }
+  }
+  const size = (data.length + 72) & ~63, m = new Uint8Array(size), view = new DataView(m.buffer);
+  m.set(data); m[data.length] = 0x80; view.setUint32(size - 4, data.length * 8);
+  const ror = (x, n) => x >>> n | x << 32 - n;
+  for (let o = 0; o < size; o += 64) {
+    const w = [], s = h.slice();
+    for (let i = 0; i < 64; i++) {
+      w[i] = i < 16 ? view.getInt32(o + 4 * i) : w[i - 16] + w[i - 7]
+        + (ror(w[i - 15], 7) ^ ror(w[i - 15], 18) ^ w[i - 15] >>> 3) + (ror(w[i - 2], 17) ^ ror(w[i - 2], 19) ^ w[i - 2] >>> 10) | 0;
+      const a = s[0], e = s[4];
+      const t1 = s[7] + (ror(e, 6) ^ ror(e, 11) ^ ror(e, 25)) + (e & s[5] ^ ~e & s[6]) + k[i] + w[i] | 0;
+      const t2 = (ror(a, 2) ^ ror(a, 13) ^ ror(a, 22)) + (a & s[1] ^ a & s[2] ^ s[1] & s[2]) | 0;
+      s.pop(); s.unshift(t1 + t2 | 0); s[4] = s[4] + t1 | 0;
+    }
+    for (let i = 0; i < 8; i++) h[i] = h[i] + s[i] | 0;
+  }
+  const out = new DataView(new ArrayBuffer(32));
+  h.forEach((v, i) => out.setInt32(4 * i, v));
+  return new Uint8Array(out.buffer);
+}
+function hmac(key, data) { // keys up to 64 bytes
+  const pad = x => { const p = new Uint8Array(64).fill(x); key.forEach((b, i) => p[i] ^= b); return p; };
+  return sha256(new Uint8Array([...pad(0x5C), ...sha256(new Uint8Array([...pad(0x36), ...data]))]));
+}
+const utf8 = s => new TextEncoder().encode(s);
+const u16 = (d, i) => d[i] | d[i + 1] << 8;
+const bytes = v => [v & 255, v >> 8];
+
+// ---- State ----
+let ws = null, stage = '', seq = 0, lastMessage = 0, lastPoll = 0, tick = 0;
+let boot = -1, resetReason = 0, restarts = 0;
+let version = null, wifi = null, busy = false, synced = false, dirty = false, pollSeq = -1;
+const calibration = Array(SERVOS).fill(null), target = Array(SERVOS).fill(900);
+const marks = Array.from({ length: SERVOS }, () => ({})), dragging = Array(SERVOS).fill(false);
+let password = '';
+try { password = localStorage.getItem('password') || ''; } catch { /* private mode */ }
+
+function setStatus(text, warn) { $('status').textContent = text; $('status').className = warn ? 'warn' : ''; }
+function send(cmd, ...payload) {
+  if (!ws || stage !== 'ready' || ws.readyState !== WebSocket.OPEN) return -1;
+  seq = seq + 1 & 255;
+  ws.send(encode(cmd, seq, payload));
+  return seq;
+}
+
+function connect() {
+  if (ws) { ws.onclose = ws.onmessage = ws.onopen = null; ws.close(); }
+  stage = 'hello'; version = null; wifi = null; synced = dirty = busy = false; pollSeq = -1; calibration.fill(null);
+  lastMessage = Date.now();
+  const s = ws = new WebSocket(`ws://${location.host}/ws`);
+  s.binaryType = 'arraybuffer';
+  s.onopen = () => s.send(new Uint8Array([0]));
+  s.onmessage = e => { lastMessage = Date.now(); receive(new Uint8Array(e.data)); };
+  s.onclose = () => { if (stage !== 'login') { stage = 'closed'; show(); } };
+}
+
+function receive(d) {
+  if (stage === 'hello') {
+    stage = 'proof';
+    ws.send(new Uint8Array([1, ...hmac(utf8(password), new Uint8Array([...utf8('web'), ...d])).subarray(0, 16)]));
+    return;
+  }
+  if (stage === 'proof') {
+    if (d[0] === 1) {
+      stage = 'ready';
+      try { localStorage.setItem('password', password); } catch { /* private mode */ }
+    } else {
+      askPassword(true);
+    }
+    show();
+    return;
+  }
+  const p = decode(d);
+  if (!p) return;
+  busy = p.status === STATUS_BUSY;
+  if (busy) dirty = false;
+  if (p.status !== 0 && p.status !== STATUS_STORAGE) {
+    if (p.cmd === SET_WIFI) $('wifiState').textContent = t.refusedBy + p.status;
+    show();
+    return;
+  }
+  const data = p.data;
+  if (p.cmd === GET_INFO) { resetReason = data[1]; version = new TextDecoder().decode(data.subarray(2)); }
+  if (p.cmd === GET_CALIBRATION || p.cmd === SET_CALIBRATION) calibration[data[0] - 1] = { open: u16(data, 1), closed: u16(data, 3) };
+  if (p.cmd === GET_WIFI || p.cmd === SET_WIFI) {
+    wifi = { state: data[0], reason: data[1], ip: data.slice(2, 6).join('.'), rssi: data[6] << 24 >> 24, ap: data[7], ssid: new TextDecoder().decode(data.subarray(8)) };
+    showWifi();
+  }
+  if (p.cmd === GET_ALL) {
+    const now = data[data.length - 1];
+    if (boot >= 0 && now !== boot) { restarts++; version = null; synced = dirty = false; }
+    boot = now;
+  }
+  if (p.cmd === GET_ALL && p.seq === pollSeq && !dirty) {
+    // The hand's pose is the truth, except for what the user is moving right now.
+    for (let i = 0; i < SERVOS; i++) if (!dragging[i]) target[i] = u16(data, 1 + 4 * i);
+    synced = true;
+  }
+  show();
+}
+
+function askPassword(wrong) {
+  stage = 'login';
+  if (ws) { ws.onclose = null; ws.close(); ws = null; }
+  setStatus(wrong && password ? t.wrong : '', true);
+  $('password').value = '';
+}
+
+setInterval(() => {
+  const now = Date.now();
+  if (stage === 'login') return;
+  // A lost Wi-Fi does not close the socket for a long time.
+  if (stage === 'closed' ? now - lastMessage > 1000 : now - lastMessage > 3000) { connect(); show(); return; }
+  if (stage !== 'ready' || ws.bufferedAmount > 0) return;
+  if (dirty) { dirty = false; pollSeq = -1; send(SET_ALL, ...target.flatMap(bytes)); }
+  if (now - lastPoll >= 250) {
+    lastPoll = now;
+    if (version === null) send(GET_INFO);
+    calibration.forEach((c, i) => { if (!c) send(GET_CALIBRATION, i + 1); });
+    if (tick++ % 8 === 0) send(GET_WIFI);
+    pollSeq = send(GET_ALL);
+  }
+}, 50);
+
+// ---- View ----
+const calibrated = i => calibration[i] && (calibration[i].open !== 0 || calibration[i].closed !== ANGLE_MAX);
+const toAngle = (i, v) => Math.round(calibration[i].open + (calibration[i].closed - calibration[i].open) * v / 1000);
+const toSlider = (i, a) => Math.round((a - calibration[i].open) * 1000 / (calibration[i].closed - calibration[i].open));
+
+const fingers = target.map((_, i) => {
+  const box = document.createElement('div'), row = document.createElement('div'), calib = document.createElement('div');
+  const name = document.createElement('label'), value = document.createElement('span'), slider = document.createElement('input');
+  const button = (text, action) => { const b = document.createElement('button'); b.className = 'small'; b.textContent = text; b.onclick = action; return b; };
+  const hint = document.createElement('p'), buttons = document.createElement('div');
+  box.className = 'finger'; row.className = buttons.className = 'row'; calib.className = 'calib'; calib.hidden = true; value.className = 'value';
+  name.textContent = `${t.finger} ${i + 1}`; name.htmlFor = slider.id = `slider${i}`;
+  Object.assign(slider, { type: 'range', min: 0, max: 1000 });
+  slider.oninput = () => { target[i] = toAngle(i, +slider.value); dirty = true; show(); };
+  slider.onpointerdown = () => { dragging[i] = true; };
+  slider.onpointerup = slider.onpointercancel = () => { dragging[i] = false; };
+  hint.textContent = t.calibHint;
+  buttons.append(
+    button(t.reset, () => { marks[i] = {}; hint.textContent = t.calibHint; send(SET_CALIBRATION, i + 1, 0, 0, ...bytes(ANGLE_MAX)); }),
+    button(t.openHere, () => mark(i, 'open', hint)), button(t.closedHere, () => mark(i, 'closed', hint)));
+  calib.append(hint, buttons);
+  row.append(name, value, button(t.calibrate, () => { calib.hidden = !calib.hidden; }));
+  box.append(row, slider, calib);
+  $('fingers').append(box);
+  return { slider, value };
+});
+
+function mark(i, which, hint) {
+  marks[i][which] = target[i];
+  const { open, closed } = marks[i];
+  if (open === undefined || closed === undefined) { hint.textContent = t.other; return; }
+  marks[i] = {};
+  if (Math.abs(open - closed) < 10) { hint.textContent = t.same; return; }
+  hint.textContent = t.calibHint;
+  send(SET_CALIBRATION, i + 1, ...bytes(open), ...bytes(closed));
+}
+function moveAll(which) {
+  calibration.forEach((c, i) => { if (calibrated(i)) target[i] = c[which]; });
+  dirty = true; show();
+}
+
+function showWifi() {
+  let s = t['w' + wifi.state] || '';
+  if (wifi.state === 1) {
+    s += wifi.ssid + '...';
+    if ([201, 210, 211, 212].includes(wifi.reason)) s += ' ' + t.noNetwork;
+    else if ([2, 14, 15, 202, 204].includes(wifi.reason)) s += ' ' + t.refused;
+    else if (wifi.reason) s += ' ' + t.reason + wifi.reason;
+  }
+  if (wifi.state === 2) s += `${wifi.ssid}: http://${wifi.ip}, ${wifi.rssi} dBm`;
+  $('wifiState').textContent = s;
+}
+
+function show() {
+  $('login').hidden = stage !== 'login';
+  $('control').hidden = version === null || stage === 'login';
+  const known = stage === 'ready' && version !== null && synced && calibration.every(c => c), ready = known && !busy;
+  if (stage !== 'login') {
+    const reason = resetReason === 9 ? t.brownout : resetReason === 1 ? t.powerOn : t.otherReason + resetReason;
+    const note = restarts ? `. ${t.restarted}${reason} (${restarts})` : resetReason === 9 ? `. ${t.restarted}${reason}` : '';
+    setStatus(stage === 'closed' ? t.lost : busy ? t.busy : known ? t.ready + version + note : t.connecting, stage === 'closed' || busy || (known && note !== ''));
+  }
+  for (const e of document.querySelectorAll('#control button, #control input')) e.disabled = !ready;
+  const any = calibration.some((_, i) => calibrated(i));
+  $('openAll').disabled = $('closeAll').disabled = !ready || !any;
+  $('allHint').hidden = calibration.every((_, i) => calibrated(i));
+  if (!known) return;
+  fingers.forEach((f, i) => {
+    const v = toSlider(i, target[i]);
+    if (!dragging[i]) f.slider.value = v;
+    f.value.textContent = calibrated(i) ? `${Math.round(v / 10)} %` : `${Math.round(target[i] / 10)}°`;
+  });
+}
+
+$('openAll').onclick = () => moveAll('open');
+$('closeAll').onclick = () => moveAll('closed');
+$('login').onsubmit = e => { e.preventDefault(); password = $('password').value.trim(); connect(); show(); };
+$('wifi').onsubmit = e => {
+  e.preventDefault();
+  const ssid = utf8($('ssid').value), pass = utf8($('wifiPassword').value);
+  if (ssid.length < 1 || ssid.length > 32) { $('wifiState').textContent = t.badSsid; return; }
+  if (pass.length && (pass.length < 8 || pass.length > 63)) { $('wifiState').textContent = t.badPassword; return; }
+  send(SET_WIFI, 2, ssid.length, ...ssid, pass.length, ...pass);
+  $('wifiPassword').value = '';
+};
+$('apOnly').onclick = () => send(SET_WIFI, 1);
+
+if (password) connect(); else askPassword(false);
+show();
+</script>
+</body>
+</html>

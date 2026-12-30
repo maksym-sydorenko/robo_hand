@@ -68,6 +68,7 @@ namespace HandServoCtrl
             }
             _hand.StateChanged += UpdateUi;
             _hand.PoseAdopted += ShowPose;
+            _hand.Restarted += UpdateUi;
             _hand.Refused += (command, status) => tssStatus.Text = $"{command}: {status}";
             _hand.Failed += ex =>
             {
@@ -98,9 +99,10 @@ namespace HandServoCtrl
             connectToolStripMenuItem.Text = connected ? "Disconnect" : "Connect";
             Text = connected ? $"Handle servo control [Connected {_hand!.Name}]" : "Handle servo control [Disconnected]";
             tssStatus.Text = !connected ? "Disconnected"
-                : ready ? $"FW version: {_hand!.Version}"
-                : _hand!.Lost ? (_overUsb ? "No reply: check the port, the power and that the firmware is v2"
-                    : "No reply: check that the hand is on, in the same network and not in use over USB")
+                : ready ? $"FW version: {_hand!.Version}" + DescribeRestarts(_hand)
+                : _hand!.Busy ? "The hand is controlled over USB now"
+                : _hand.Lost ? (_overUsb ? "No reply: check the port, the power and that the firmware is v2"
+                    : "No reply: check that the hand is on, and in the same network")
                 : "Connecting...";
             _wifiMenuItem.Enabled = ready && _overUsb;
             foreach (TrackBar slider in _sliders)
@@ -111,6 +113,19 @@ namespace HandServoCtrl
             {
                 ShowPose();
             }
+        }
+
+        private static string DescribeRestarts(HandConnection hand)
+        {
+            string reason = hand.ResetReason switch
+            {
+                ResetReason.Brownout => "supply voltage dropped",
+                ResetReason.PowerOn => "power was off",
+                ResetReason other => other.ToString(),
+            };
+            return hand.Restarts > 0 ? $"   Restarted {hand.Restarts}x, last: {reason}"
+                : hand.ResetReason == ResetReason.Brownout ? "   Last restart: " + reason
+                : "";
         }
 
         /// <summary>Show the hand's bounds and angles on the sliders.</summary>

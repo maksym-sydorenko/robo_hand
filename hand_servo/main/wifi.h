@@ -1,11 +1,8 @@
-// Wi-Fi station and the UDP transport.
+// Wi-Fi: a station, the hand's own access point, and the UDP transport.
 #pragma once
 
-#include <stddef.h>
 #include <stdint.h>
 
-#include "esp_err.h"
-#include "protocol.h"
 #include "wifi_settings.h"
 
 #define WIFI_UDP_PORT 4210
@@ -14,18 +11,17 @@ typedef enum {
     WIFI_STATE_OFF = 0,
     WIFI_STATE_CONNECTING = 1,
     WIFI_STATE_CONNECTED = 2,
+    WIFI_STATE_AP_ONLY = 3,
+    WIFI_STATE_ERROR = 4,                      // the driver did not start
 } wifi_state_t;
 
-// Runs a request that came over Wi-Fi. Returns the size of the reply in out
-// (PROTO_MAX_FRAME bytes), 0 for no reply.
-typedef size_t (*wifi_request_t)(const proto_frame_t *request, uint8_t *out);
+// Take new settings, on the first call too. Returns at once; they come into force half a
+// second later, so that the reply can still leave over the present network.
+void wifi_apply(const wifi_settings_t *settings);
 
-// Call once, before the others.
-esp_err_t wifi_init(wifi_request_t on_request);
-
-// Join the network, or turn Wi-Fi off if the ssid is empty. Returns without waiting.
-esp_err_t wifi_apply(const wifi_settings_t *settings);
-
-// GET_WIFI data: state, reason of the last disconnection, IPv4 address (4), RSSI (signed), ssid.
-// Returns the size.
+// GET_WIFI data: state, reason of the last failure, IPv4 address in the network (4), RSSI
+// (signed), whether the own network is open, ssid. Returns the size.
 uint8_t wifi_status(uint8_t *out);
+
+// Name of the hand's own network; out must hold WIFI_SSID_MAX + 1 bytes.
+void wifi_ap_name(char *out);

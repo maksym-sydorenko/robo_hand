@@ -12,6 +12,7 @@ namespace HandLink.Tests
             public readonly (ushort Open, ushort Closed)[] Calibration = Enumerable.Repeat(((ushort)0, (ushort)1800), 5).ToArray();
             public readonly List<Command> Seen = new();
             public readonly HandSession Session;
+            public byte Boot = 200, Reset = 1;
             public bool SafePose = true;
             public bool Connected = true;
             public Func<Packet, bool> Lose = _ => false;
@@ -46,6 +47,7 @@ namespace HandLink.Tests
                 {
                     case Command.GetInfo:
                         reply.Add(5);
+                        reply.Add(Reset);
                         reply.AddRange("v2.0"u8.ToArray());
                         break;
                     case Command.SetAll:
@@ -55,6 +57,7 @@ namespace HandLink.Tests
                     case Command.GetAll:
                         reply.Add((byte)(SafePose ? 1 : 0));
                         foreach (ushort t in Target) { U16(t); U16(t); }
+                        reply.Add(Boot);
                         break;
                     case Command.SetCalibration or Command.GetCalibration:
                         int s = p.Payload[0] - 1;
@@ -141,6 +144,47 @@ namespace HandLink.Tests
             Assert.True(hand.Session.Ready);
             Assert.Equal(900, hand.Session.Target(0));
             Assert.DoesNotContain(Command.SetAll, hand.Seen);
+        }
+
+        [Fact]
+        public void ARestartIsNoticedEvenIfThePoseIsTheSame()
+        {
+            var hand = new FakeHand();
+            hand.Run(500);
+            var reasons = new List<ResetReason>();
+            hand.Session.Restarted += () => reasons.Add(hand.Session.ResetReason);
+            hand.Session.SetTarget(0, 1500);
+            hand.Run(500);
+            Assert.Empty(reasons);
+
+            hand.Boot++;
+            hand.Reset = (byte)ResetReason.Brownout;
+            hand.SafePose = true;
+            Array.Fill(hand.Target, (ushort)900);
+            hand.Seen.Clear();
+            hand.Run(1000);
+            Assert.Equal(ResetReason.Brownout, Assert.Single(reasons));
+            Assert.Equal(1, hand.Session.Restarts);
+            Assert.True(hand.Session.Ready);
+            Assert.Equal(900, hand.Session.Target(0));
+            Assert.DoesNotContain(Command.SetAll, hand.Seen); // the old angles are not forced on it
+        }
+
+        [Fact]
+        public void ABusyHandIsNotControlled()
+        {
+            var hand = new FakeHand();
+            hand.Run(500);
+            for (; hand.Now < 2000; hand.Now += 20)
+            {
+                hand.Session.Tick(hand.Now);
+                hand.Session.Receive(new Packet(0x84, 0, new byte[] { (byte)Status.Busy }), hand.Now);
+            }
+            Assert.True(hand.Session.Busy);
+            Assert.True(hand.Session.Lost);
+            hand.Run(1000);
+            Assert.True(hand.Session.Ready);
+            Assert.False(hand.Session.Busy);
         }
 
         [Fact]
