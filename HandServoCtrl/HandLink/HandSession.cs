@@ -1,13 +1,13 @@
 using System.Buffers.Binary;
 
-namespace HandServoCtrl
+namespace HandLink
 {
     /// <summary>
     /// The PC side of protocol v2, without UI or port: what to send and what the replies mean.
     /// <see cref="Tick"/> is called often; it sends the newest angles, polls the hand (which also
     /// keeps it out of the safe pose) and repeats whatever was lost. Used from one thread.
     /// </summary>
-    internal sealed class HandSession
+    public sealed class HandSession
     {
         public const int Servos = 5;
         public const int AngleMax = 1800;

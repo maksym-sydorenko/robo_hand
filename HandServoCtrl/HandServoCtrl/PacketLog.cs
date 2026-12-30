@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using HandLink;
 
 namespace HandServoCtrl
 {
@@ -22,14 +23,14 @@ namespace HandServoCtrl
             { IsBackground = true, Name = "packet log" }.Start();
         }
 
-        public static void Write(string prefix, Packet packet)
+        public static void Write(Packet packet, bool sent)
         {
             // The poll repeats four times a second and would bury everything else.
             if ((packet.Cmd & ~Packet.ReplyFlag) == (byte)Command.GetAll)
             {
                 return;
             }
-            Lines.TryAdd(prefix + " " + BitConverter.ToString(packet.ToBytes()).Replace('-', ' '));
+            Lines.TryAdd((sent ? ">>> " : "<<< ") + BitConverter.ToString(packet.ToBytes()).Replace('-', ' '));
         }
     }
 }

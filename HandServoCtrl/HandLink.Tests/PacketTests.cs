@@ -1,6 +1,6 @@
 using Xunit;
 
-namespace HandServoCtrl.Tests
+namespace HandLink.Tests
 {
     public class PacketTests
     {

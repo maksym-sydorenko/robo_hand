@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using Xunit;
 
-namespace HandServoCtrl.Tests
+namespace HandLink.Tests
 {
     public class HandSessionTests
     {

@@ -1,9 +1,9 @@
-﻿using System.Buffers.Binary;
+using System.Buffers.Binary;
 
-namespace HandServoCtrl
+namespace HandLink
 {
     /// <summary>Protocol v2 commands (see PROTOCOL.md).</summary>
-    internal enum Command : byte
+    public enum Command : byte
     {
         GetInfo = 0x00,
         SetServo = 0x01,
@@ -17,7 +17,7 @@ namespace HandServoCtrl
     }
 
     /// <summary>First payload byte of every reply.</summary>
-    internal enum Status : byte
+    public enum Status : byte
     {
         Ok = 0,
         BadCommand = 1,
@@ -30,7 +30,7 @@ namespace HandServoCtrl
     /// <summary>
     /// Protocol v2 frame: FE A2 | CMD | SEQ | LEN | PAYLOAD | CRC16 (little-endian, over CMD..PAYLOAD).
     /// </summary>
-    internal sealed record Packet(byte Cmd, byte Seq, byte[] Payload)
+    public sealed record Packet(byte Cmd, byte Seq, byte[] Payload)
     {
         public const byte Sync0 = 0xFE;
         public const byte Sync1 = 0xA2;

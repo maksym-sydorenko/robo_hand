@@ -17,7 +17,9 @@ ESP32 provides processing power, and flexibility for integration with external d
 ---
 
 ## Repository Structure
-- `HandServoCtrl/` — main controller logic for servo control  
+- `HandServoCtrl/HandServoCtrl/` — PC application (WinForms)  
+- `HandServoCtrl/HandLink/` — library: protocol and connection to the hand, without UI  
+- `HandServoCtrl/HandLink.Tests/` — its tests  
 - `hand_servo/` — low-level drivers and usage examples  
 - `PROTOCOL.md` — protocol between the PC and the hand (v2)  
 - `img/` — diagrams and illustrations  
