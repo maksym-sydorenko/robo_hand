@@ -17,7 +17,9 @@ h2 { font-size: 1rem; margin: 0 0 .5rem; }
 .row { display: flex; gap: .5rem; align-items: center; justify-content: space-between; flex-wrap: wrap; }
 .finger + .finger { border-top: 1px solid var(--line); margin-top: .6rem; padding-top: .6rem; }
 .value { color: var(--soft); font-variant-numeric: tabular-nums; margin-left: auto; }
-input[type=range] { width: 100%; height: 2.5rem; margin: 0; accent-color: var(--accent); touch-action: pan-y; }
+.move { display: flex; gap: .6rem; align-items: center; margin-top: .3rem; }
+.move button { flex: none; width: 3.4rem; height: 2.8rem; padding: 0; font-size: 1.5rem; line-height: 1; touch-action: manipulation; }
+progress { flex: 1; min-width: 0; height: .6rem; accent-color: var(--accent); }
 input[type=text], input[type=password] { width: 100%; padding: .6rem; font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: .5rem; margin: .2rem 0 .6rem; }
 button { font: inherit; padding: .55rem .9rem; border-radius: .5rem; border: 1px solid var(--line); background: var(--card); color: inherit; }
 button.main { background: var(--accent); border-color: var(--accent); color: var(--card); }
@@ -71,7 +73,7 @@ const TEXT = {
     openAll: 'Open hand', closeAll: 'Close hand', allHint: 'For calibrated fingers only.', finger: 'Finger', calibrate: 'Calibrate',
     openHere: 'Open here', closedHere: 'Closed here', reset: 'Reset',
     calibHint: 'Reset, move the finger and mark where it is open and where it is closed.', other: 'Now mark the other position.',
-    same: 'Both positions are the same. Mark them again.',
+    same: 'Both positions are the same. Mark them again.', less: 'open by 5°', more: 'close by 5°',
     connecting: 'Connecting...', ready: 'Connected, firmware ', busy: 'Controlled by the PC now', lost: 'No connection, trying again...',
     wrong: 'Wrong password', network: 'Network (2.4 GHz)', join: 'Join', apOnly: 'Only its own network',
     wifiHint: 'If the network is not there, the hand opens its own one after 30 s.',
@@ -84,7 +86,7 @@ const TEXT = {
     openAll: 'Розкрити', closeAll: 'Стиснути', allHint: 'Лише для відкаліброваних пальців.', finger: 'Палець', calibrate: 'Калібрувати',
     openHere: 'Тут розігнутий', closedHere: 'Тут зігнутий', reset: 'Скинути',
     calibHint: 'Скинь, рухай палець і познач, де він розігнутий, а де зігнутий.', other: 'Тепер познач друге положення.',
-    same: 'Обидва положення однакові. Познач їх ще раз.',
+    same: 'Обидва положення однакові. Познач їх ще раз.', less: 'розігнути на 5°', more: 'зігнути на 5°',
     connecting: 'Підключення...', ready: 'Підключено, прошивка ', busy: 'Зараз керує ПК', lost: "Немає зв'язку, пробую знову...",
     wrong: 'Неправильний пароль', network: 'Мережа (2,4 ГГц)', join: 'Підключити', apOnly: 'Лише власна мережа',
     wifiHint: 'Якщо мережі немає, через 30 с рука відкриє власну.',
@@ -101,7 +103,7 @@ for (const e of document.querySelectorAll('[data-t]')) e.textContent = t[e.datas
 
 // ---- Protocol v2 (PROTOCOL.md) ----
 const GET_INFO = 0, SET_ALL = 3, GET_ALL = 4, SET_CALIBRATION = 5, GET_CALIBRATION = 6, SET_WIFI = 0x10, GET_WIFI = 0x11;
-const SERVOS = 5, ANGLE_MAX = 1800, STATUS_STORAGE = 4, STATUS_BUSY = 6;
+const SERVOS = 5, ANGLE_MAX = 1800, STEP = 50, STATUS_STORAGE = 4, STATUS_BUSY = 6;
 
 function crc16(d) {
   let crc = 0xFFFF;
@@ -161,8 +163,8 @@ const bytes = v => [v & 255, v >> 8];
 let ws = null, stage = '', seq = 0, lastMessage = 0, lastPoll = 0, tick = 0;
 let boot = -1, resetReason = 0, restarts = 0;
 let version = null, wifi = null, busy = false, synced = false, dirty = false, pollSeq = -1;
-const calibration = Array(SERVOS).fill(null), target = Array(SERVOS).fill(900);
-const marks = Array.from({ length: SERVOS }, () => ({})), dragging = Array(SERVOS).fill(false);
+const calibration = Array(SERVOS).fill(null), target = Array(SERVOS).fill(900), current = Array(SERVOS).fill(900);
+const marks = Array.from({ length: SERVOS }, () => ({}));
 let password = '';
 try { password = localStorage.getItem('password') || ''; } catch { /* private mode */ }
 
@@ -221,10 +223,11 @@ function receive(d) {
     const now = data[data.length - 1];
     if (boot >= 0 && now !== boot) { restarts++; version = null; synced = dirty = false; }
     boot = now;
+    for (let i = 0; i < SERVOS; i++) current[i] = u16(data, 3 + 4 * i);
   }
   if (p.cmd === GET_ALL && p.seq === pollSeq && !dirty) {
-    // The hand's pose is the truth, except for what the user is moving right now.
-    for (let i = 0; i < SERVOS; i++) if (!dragging[i]) target[i] = u16(data, 1 + 4 * i);
+    // The hand's pose is the truth, unless a step has been made since it was asked.
+    for (let i = 0; i < SERVOS; i++) target[i] = u16(data, 1 + 4 * i);
     synced = true;
   }
   show();
@@ -255,29 +258,35 @@ setInterval(() => {
 
 // ---- View ----
 const calibrated = i => calibration[i] && (calibration[i].open !== 0 || calibration[i].closed !== ANGLE_MAX);
-const toAngle = (i, v) => Math.round(calibration[i].open + (calibration[i].closed - calibration[i].open) * v / 1000);
-const toSlider = (i, a) => Math.round((a - calibration[i].open) * 1000 / (calibration[i].closed - calibration[i].open));
+// How far the finger is closed, 0 to 1.
+const closedPart = (i, a) => (a - calibration[i].open) / (calibration[i].closed - calibration[i].open);
+function step(i, direction) { // 1 closes, -1 opens
+  const { open, closed } = calibration[i];
+  const angle = target[i] + (closed > open ? STEP : -STEP) * direction;
+  target[i] = Math.min(Math.max(angle, Math.min(open, closed)), Math.max(open, closed));
+  dirty = true; show();
+}
 
 const fingers = target.map((_, i) => {
   const box = document.createElement('div'), row = document.createElement('div'), calib = document.createElement('div');
-  const name = document.createElement('label'), value = document.createElement('span'), slider = document.createElement('input');
+  const name = document.createElement('label'), value = document.createElement('span'), bar = document.createElement('progress');
   const button = (text, action) => { const b = document.createElement('button'); b.className = 'small'; b.textContent = text; b.onclick = action; return b; };
   const hint = document.createElement('p'), buttons = document.createElement('div');
   box.className = 'finger'; row.className = buttons.className = 'row'; calib.className = 'calib'; calib.hidden = true; value.className = 'value';
-  name.textContent = `${t.finger} ${i + 1}`; name.htmlFor = slider.id = `slider${i}`;
-  Object.assign(slider, { type: 'range', min: 0, max: 1000 });
-  slider.oninput = () => { target[i] = toAngle(i, +slider.value); dirty = true; show(); };
-  slider.onpointerdown = () => { dragging[i] = true; };
-  slider.onpointerup = slider.onpointercancel = () => { dragging[i] = false; };
+  name.textContent = `${t.finger} ${i + 1}`; name.htmlFor = bar.id = `bar${i}`;
+  const move = document.createElement('div'), less = button('−', () => step(i, -1)), more = button('+', () => step(i, 1));
+  move.className = 'move'; less.className = more.className = '';
+  less.ariaLabel = `${t.finger} ${i + 1}: ${t.less}`; more.ariaLabel = `${t.finger} ${i + 1}: ${t.more}`;
+  move.append(less, bar, more);
   hint.textContent = t.calibHint;
   buttons.append(
     button(t.reset, () => { marks[i] = {}; hint.textContent = t.calibHint; send(SET_CALIBRATION, i + 1, 0, 0, ...bytes(ANGLE_MAX)); }),
     button(t.openHere, () => mark(i, 'open', hint)), button(t.closedHere, () => mark(i, 'closed', hint)));
   calib.append(hint, buttons);
   row.append(name, value, button(t.calibrate, () => { calib.hidden = !calib.hidden; }));
-  box.append(row, slider, calib);
+  box.append(row, move, calib);
   $('fingers').append(box);
-  return { slider, value };
+  return { bar, value, less, more };
 });
 
 function mark(i, which, hint) {
@@ -321,9 +330,11 @@ function show() {
   $('allHint').hidden = calibration.every((_, i) => calibrated(i));
   if (!known) return;
   fingers.forEach((f, i) => {
-    const v = toSlider(i, target[i]);
-    if (!dragging[i]) f.slider.value = v;
-    f.value.textContent = calibrated(i) ? `${Math.round(v / 10)} %` : `${Math.round(target[i] / 10)}°`;
+    const part = Math.min(Math.max(closedPart(i, current[i]), 0), 1), { open, closed } = calibration[i];
+    f.bar.value = part;
+    f.value.textContent = `${Math.round(current[i] / 10)}°` + (calibrated(i) ? ` · ${Math.round(part * 100)} %` : '');
+    f.less.disabled = !ready || target[i] === open;
+    f.more.disabled = !ready || target[i] === closed;
   });
 }
 

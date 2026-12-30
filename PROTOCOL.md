@@ -62,8 +62,8 @@ give no feedback, so it is not a measured position.
   not calibrated. If the string slips, calibrate again.
 - **Speed.** Servos move to the target no faster than the set speed: 10..1000 °/s, 90 by default. Faster moves
   draw more current: with a weak supply the voltage drops and the ESP32 restarts.
-  One or two servos move at this speed; when more move at once, they share 2.5 times it, so all
-  five together move at half of it.
+  One servo moves at this speed; when more move at once, they share 1.5 times it, so all five
+  together move at less than a third of it.
 - **Link loss.** With no valid frame for the timeout (200..60000 ms, 1000 by default) the hand
   goes to the safe pose: calibrated fingers open, the others at 90°. An object held in the
   hand is released.

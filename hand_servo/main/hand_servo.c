@@ -3,6 +3,7 @@
 #include "driver/uart.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -143,6 +144,8 @@ void app_main(void) {
     commands_step(0, angle);
     for (int id = 0; id < HAND_SERVOS; ++id) {
         servo_init(id, angle[id]);
+        // Pulses one after another, not together: servos draw the most current right after one.
+        esp_rom_delay_us(SERVO_PERIOD_MS * 1000 / HAND_SERVOS);
     }
     uart_init();
 

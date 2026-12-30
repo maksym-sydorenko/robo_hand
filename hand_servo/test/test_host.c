@@ -191,7 +191,7 @@ static void test_motion(void) {
 
 static void test_total_speed(void) {
     // Tenths of a degree in 20 ms at 90 deg/s, by the number of servos moving.
-    static const int expected[] = {0, 18, 18, 15, 11, 9};
+    static const int expected[] = {0, 18, 13, 9, 6, 5};
     for (int n = 1; n <= HAND_SERVOS; ++n) {
         hand_t h;
         new_hand(&h);

@@ -7,7 +7,7 @@
 
 #include "protocol.h"
 
-#define HAND_FW_VERSION "v2.2"
+#define HAND_FW_VERSION "v2.3"
 #define HAND_SERVOS 5
 
 // Angles are in tenths of a degree, 0..1800; 900 is the middle.
@@ -19,8 +19,8 @@
 #define HAND_SPEED_MAX 1000
 #define HAND_SPEED_DEFAULT 90      // faster moves draw more current than USB can give
 // All servos together move at most this many times the speed of one, in percent: they share
-// one supply. Two may move at full speed; five slow down to half of it.
-#define HAND_TOTAL_SPEED_PERCENT 250
+// one supply. One may move at full speed; five slow down to less than a third of it.
+#define HAND_TOTAL_SPEED_PERCENT 150
 #define HAND_TIMEOUT_MIN 200      // ms without a valid frame before the safe pose
 #define HAND_TIMEOUT_MAX 60000
 #define HAND_TIMEOUT_DEFAULT 1000

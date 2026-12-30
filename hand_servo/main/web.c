@@ -77,12 +77,23 @@ static esp_err_t on_message(httpd_req_t *req) {
     static uint8_t message[MAX_MESSAGE];
     httpd_ws_frame_t frame = {0};
     ESP_RETURN_ON_ERROR(httpd_ws_recv_frame(req, &frame, 0), TAG, "frame");
-    if (id == MAX_CLIENTS || frame.len > sizeof(message) || frame.type != HTTPD_WS_TYPE_BINARY) {
+    if (id == MAX_CLIENTS || frame.len > sizeof(message)) {
         return ESP_FAIL;                       // closes the connection
     }
     if (frame.len > 0) {
         frame.payload = message;
         ESP_RETURN_ON_ERROR(httpd_ws_recv_frame(req, &frame, frame.len), TAG, "frame");
+    }
+    if (frame.type == HTTPD_WS_TYPE_PONG) {
+        return ESP_OK;                         // some clients send it unasked, to keep the connection
+    }
+    if (frame.type == HTTPD_WS_TYPE_PING || frame.type == HTTPD_WS_TYPE_CLOSE) {
+        frame.type = frame.type == HTTPD_WS_TYPE_PING ? HTTPD_WS_TYPE_PONG : HTTPD_WS_TYPE_CLOSE;
+        frame.final = true;
+        return httpd_ws_send_frame(req, &frame);
+    }
+    if (frame.type != HTTPD_WS_TYPE_BINARY) {
+        return ESP_FAIL;
     }
 
     if (s_clients[id].state == CLIENT_NEW) {
@@ -145,7 +156,9 @@ esp_err_t web_start(void) {
     config.close_fn = on_close;
     ESP_RETURN_ON_ERROR(httpd_start(&server, &config), TAG, "start");
     const httpd_uri_t page = {.uri = "/", .method = HTTP_GET, .handler = on_page};
-    const httpd_uri_t socket = {.uri = "/ws", .method = HTTP_GET, .handler = on_message, .is_websocket = true};
+    // Control frames too: the server leaves most of a PONG unread and then loses the framing.
+    const httpd_uri_t socket = {.uri = "/ws", .method = HTTP_GET, .handler = on_message, .is_websocket = true,
+                                .handle_ws_control_frames = true};
     ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server, &page), TAG, "page");
     return httpd_register_uri_handler(server, &socket);
 }
