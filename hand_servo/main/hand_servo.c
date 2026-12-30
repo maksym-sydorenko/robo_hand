@@ -1,223 +1,231 @@
 #include <string.h>
-#include <stdio.h>
 
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-#include "esp_log.h"
+#include "driver/gpio.h"
 #include "driver/mcpwm_prelude.h"
 #include "driver/uart.h"
-#include "driver/gpio.h"
+#include "esp_check.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "nvs_flash.h"
+
+#include "hand.h"
+#include "protocol.h"
 
 #define UART_NUM UART_NUM_0
 #define TXD_PIN GPIO_NUM_1
 #define RXD_PIN GPIO_NUM_3
-#define BUF_SIZE 1024
+#define UART_BAUD 115200
+#define UART_RX_BUF_SIZE 2048
+#define UART_TX_BUF_SIZE 1024
+#define UART_IDLE_MS 100          // silence after which an unfinished frame is dropped
 
 #define SERVO_MIN_PULSEWIDTH_US 500
 #define SERVO_MAX_PULSEWIDTH_US 2500
-#define SERVO_MIN_DEGREE -90
-#define SERVO_MAX_DEGREE 90
-
 #define SERVO_TIMEBASE_RESOLUTION_HZ 1000000
-#define SERVO_TIMEBASE_PERIOD 20000
+#define SERVO_PERIOD_MS 20
 
-#define SERVOS_CNT 5
-static const char* Version = "v1.0";
-mcpwm_timer_handle_t _timer[SERVOS_CNT];
-mcpwm_oper_handle_t _oper[SERVOS_CNT];
-mcpwm_cmpr_handle_t _comparator[SERVOS_CNT];
-mcpwm_gen_handle_t _generator[SERVOS_CNT];
-int _angle[SERVOS_CNT];
+static const char *TAG = "hand";
+static const int SERVO_GPIO[HAND_SERVOS] = {15, 2, 0, 4, 16};
 
-#define UART_RX_BUF_SIZE 256
-uint8_t uart_rx_buf[UART_RX_BUF_SIZE];
-int uart_rx_len = 0;
+static mcpwm_cmpr_handle_t s_comparator[HAND_SERVOS];
+static hand_t s_hand;
+static SemaphoreHandle_t s_hand_lock;
 
-enum Commands
-{
-    GET_VERSION = (uint8_t)0x00,
-    SET_SERVO = (uint8_t)0x01,
-    GET_SERVO = (uint8_t)0x02,
-    SET_ALL_SERVO = (uint8_t)0x03,
-    GET_ALL_SERVO = (uint8_t)0x04,
-    SET_SERVO_BOUNDS = (uint8_t)0x05,
-    GET_SERVO_BOUNDS = (uint8_t)0x06
-};
-
-static inline uint32_t angle_to_compare(int angle) {
-    return (angle - SERVO_MIN_DEGREE) * (SERVO_MAX_PULSEWIDTH_US - SERVO_MIN_PULSEWIDTH_US) /
-        (SERVO_MAX_DEGREE - SERVO_MIN_DEGREE) + SERVO_MIN_PULSEWIDTH_US;
+static uint32_t now_ms(void) {
+    return (uint32_t)(esp_timer_get_time() / 1000);
 }
 
-void servo_drv_create(int id, int group, int gpio) {
+// ---- Settings in flash ----
+
+#define NVS_NAMESPACE "hand"
+#define NVS_KEY "settings"
+
+static esp_err_t settings_load(hand_settings_t *settings) {
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_RETURN_ON_ERROR(nvs_flash_erase(), TAG, "nvs erase");
+        err = nvs_flash_init();
+    }
+    ESP_RETURN_ON_ERROR(err, TAG, "nvs init");
+
+    nvs_handle_t nvs;
+    err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &nvs);
+    if (err != ESP_OK) {
+        return err;               // ESP_ERR_NVS_NOT_FOUND on the first boot
+    }
+    size_t size = sizeof(*settings);
+    err = nvs_get_blob(nvs, NVS_KEY, settings, &size);
+    nvs_close(nvs);
+    if (err == ESP_OK && size != sizeof(*settings)) {
+        err = ESP_ERR_INVALID_SIZE;
+    }
+    return err;
+}
+
+static esp_err_t settings_save(const hand_settings_t *settings) {
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_blob(nvs, NVS_KEY, settings, sizeof(*settings));
+    if (err == ESP_OK) {
+        err = nvs_commit(nvs);
+    }
+    nvs_close(nvs);
+    return err;
+}
+
+// ---- Servos ----
+
+static uint32_t angle_to_us(uint16_t angle) {
+    return SERVO_MIN_PULSEWIDTH_US +
+           (uint32_t)angle * (SERVO_MAX_PULSEWIDTH_US - SERVO_MIN_PULSEWIDTH_US) / HAND_ANGLE_MAX;
+}
+
+static void servo_init(int id, uint16_t angle) {
+    // An MCPWM group has three timers and operators, so five servos need both groups.
+    int group = id / 3;
+
+    mcpwm_timer_handle_t timer;
     mcpwm_timer_config_t timer_cfg = {
         .group_id = group,
         .clk_src = MCPWM_TIMER_CLK_SRC_DEFAULT,
         .resolution_hz = SERVO_TIMEBASE_RESOLUTION_HZ,
-        .period_ticks = SERVO_TIMEBASE_PERIOD,
-        .count_mode = MCPWM_TIMER_COUNT_MODE_UP
+        .period_ticks = SERVO_PERIOD_MS * 1000,
+        .count_mode = MCPWM_TIMER_COUNT_MODE_UP,
     };
-    mcpwm_new_timer(&timer_cfg, &_timer[id]);
+    ESP_ERROR_CHECK(mcpwm_new_timer(&timer_cfg, &timer));
 
-    mcpwm_operator_config_t oper_cfg = { .group_id = group };
-    mcpwm_new_operator(&oper_cfg, &_oper[id]);
-    mcpwm_operator_connect_timer(_oper[id], _timer[id]);
+    mcpwm_oper_handle_t oper;
+    mcpwm_operator_config_t oper_cfg = {.group_id = group};
+    ESP_ERROR_CHECK(mcpwm_new_operator(&oper_cfg, &oper));
+    ESP_ERROR_CHECK(mcpwm_operator_connect_timer(oper, timer));
 
-    mcpwm_comparator_config_t cmp_cfg = { .flags.update_cmp_on_tez = true };
-    mcpwm_new_comparator(_oper[id], &cmp_cfg, &_comparator[id]);
+    mcpwm_comparator_config_t cmp_cfg = {.flags.update_cmp_on_tez = true};
+    ESP_ERROR_CHECK(mcpwm_new_comparator(oper, &cmp_cfg, &s_comparator[id]));
+    ESP_ERROR_CHECK(mcpwm_comparator_set_compare_value(s_comparator[id], angle_to_us(angle)));
 
-    mcpwm_generator_config_t gen_cfg = { .gen_gpio_num = gpio };
-    mcpwm_new_generator(_oper[id], &gen_cfg, &_generator[id]);
+    mcpwm_gen_handle_t generator;
+    mcpwm_generator_config_t gen_cfg = {.gen_gpio_num = SERVO_GPIO[id]};
+    ESP_ERROR_CHECK(mcpwm_new_generator(oper, &gen_cfg, &generator));
+    ESP_ERROR_CHECK(mcpwm_generator_set_action_on_timer_event(generator,
+        MCPWM_GEN_TIMER_EVENT_ACTION(MCPWM_TIMER_DIRECTION_UP, MCPWM_TIMER_EVENT_EMPTY, MCPWM_GEN_ACTION_HIGH)));
+    ESP_ERROR_CHECK(mcpwm_generator_set_action_on_compare_event(generator,
+        MCPWM_GEN_COMPARE_EVENT_ACTION(MCPWM_TIMER_DIRECTION_UP, s_comparator[id], MCPWM_GEN_ACTION_LOW)));
 
-    mcpwm_comparator_set_compare_value(_comparator[id], angle_to_compare(0));
+    ESP_ERROR_CHECK(mcpwm_timer_enable(timer));
+    ESP_ERROR_CHECK(mcpwm_timer_start_stop(timer, MCPWM_TIMER_START_NO_STOP));
 }
 
-void servo_drv_start(int id) {
-    mcpwm_generator_set_action_on_timer_event(_generator[id],
-        MCPWM_GEN_TIMER_EVENT_ACTION(MCPWM_TIMER_DIRECTION_UP, MCPWM_TIMER_EVENT_EMPTY, MCPWM_GEN_ACTION_HIGH));
-    mcpwm_generator_set_action_on_compare_event(_generator[id],
-        MCPWM_GEN_COMPARE_EVENT_ACTION(MCPWM_TIMER_DIRECTION_UP, _comparator[id], MCPWM_GEN_ACTION_LOW));
+static void servo_task(void *arg) {
+    TickType_t wake = xTaskGetTickCount();
+    while (true) {
+        uint16_t angle[HAND_SERVOS];
+        xSemaphoreTake(s_hand_lock, portMAX_DELAY);
+        hand_step(&s_hand, now_ms(), SERVO_PERIOD_MS);
+        memcpy(angle, s_hand.current, sizeof(angle));
+        xSemaphoreGive(s_hand_lock);
 
-    mcpwm_timer_enable(_timer[id]);
-    mcpwm_timer_start_stop(_timer[id], MCPWM_TIMER_START_NO_STOP);
+        for (int id = 0; id < HAND_SERVOS; ++id) {
+            mcpwm_comparator_set_compare_value(s_comparator[id], angle_to_us(angle[id]));
+        }
+        vTaskDelayUntil(&wake, pdMS_TO_TICKS(SERVO_PERIOD_MS));
+    }
 }
 
-void servo_drv_update(int id) {
-    mcpwm_comparator_set_compare_value(_comparator[id], angle_to_compare(_angle[id]));
+// ---- Commands ----
+
+// Common to all transports: run the request, save the settings if they changed,
+// and serialise the reply into out (PROTO_MAX_FRAME bytes).
+static size_t process_request(const proto_frame_t *request, uint8_t *out) {
+    proto_frame_t reply;
+    hand_settings_t settings;
+
+    xSemaphoreTake(s_hand_lock, portMAX_DELAY);
+    bool changed = hand_handle(&s_hand, request, now_ms(), &reply);
+    settings = s_hand.settings;
+    xSemaphoreGive(s_hand_lock);
+
+    if (changed && settings_save(&settings) != ESP_OK) {
+        reply.payload[0] = STATUS_STORAGE;
+    }
+    return proto_encode(&reply, out);
 }
 
-void uart_init() {
+static void uart_init(void) {
     const uart_config_t uart_config = {
-        .baud_rate = 115200,
+        .baud_rate = UART_BAUD,
         .data_bits = UART_DATA_8_BITS,
         .parity = UART_PARITY_DISABLE,
         .stop_bits = UART_STOP_BITS_1,
-        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
     };
-    uart_driver_install(UART_NUM, BUF_SIZE * 2, 0, 0, NULL, 0);
-    uart_param_config(UART_NUM, &uart_config);
-    uart_set_pin(UART_NUM, TXD_PIN, RXD_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+    ESP_ERROR_CHECK(uart_driver_install(UART_NUM, UART_RX_BUF_SIZE, UART_TX_BUF_SIZE, 0, NULL, 0));
+    ESP_ERROR_CHECK(uart_param_config(UART_NUM, &uart_config));
+    ESP_ERROR_CHECK(uart_set_pin(UART_NUM, TXD_PIN, RXD_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
 }
 
-void handle_uart_command(uint8_t cmd, uint8_t* payload, uint8_t sz) {
-    switch (cmd) {
-        case GET_VERSION:
-        {
-            sz = strlen(Version);
-            uint8_t data[sz + 4];
-            memcpy(data + 4, Version, sz);
-            data[0] = 0xFE;
-            data[1] = GET_VERSION;
-            data[2] = sz;
-
-            uart_write_bytes(UART_NUM, data, sz + 4);
-        }
-        break;
-        case SET_SERVO:
-        {
-            if (sz >= 2) {
-                uint8_t servo = payload[0] - 1;
-                int angle = payload[1] - 90;
-                if (servo < SERVOS_CNT) {
-                    _angle[servo] = angle;
-                    servo_drv_update(servo);
-                    uint8_t data[6];
-                    data[0] = 0xFE;
-                    data[1] = SET_SERVO;
-                    data[2] = 2;
-                    data[4] = payload[0];
-                    data[5] = payload[1];
-                    uart_write_bytes(UART_NUM, data, 6);
-                }
-            }
-
-        }break;
-        case GET_SERVO:
-        {
-            if (sz >= 2) {
-                uint8_t servo = payload[0] - 1;
-                if (servo < SERVOS_CNT) {
-                    uint8_t data[6];
-                    data[0] = 0xFE;
-                    data[1] = GET_SERVO;
-                    data[2] = 2;
-                    data[4] = payload[0];
-                    data[5] = (uint8_t)(_angle[servo] + 90);
-                    uart_write_bytes(UART_NUM, data, 6);
-                }
-            }
-
-        }break;
+static void uart_handle_frames(proto_parser_t *parser) {
+    proto_frame_t request;
+    uint8_t out[PROTO_MAX_FRAME];
+    while (proto_next(parser, &request)) {
+        size_t size = process_request(&request, out);
+        uart_write_bytes(UART_NUM, out, size);
     }
 }
 
-void parse_uart_buffer() {
-    while (uart_rx_len >= 4) {
-        int start = -1;
-        for (int i = 0; i < uart_rx_len - 3; ++i) {
-            if (uart_rx_buf[i] == 0xFE) {
-                start = i;
-                break;
-            }
-        }
-
-        if (start == -1) {
-            uart_rx_len = 0;
-            return;
-        }
-
-        if (start > 0) {
-            memmove(uart_rx_buf, uart_rx_buf + start, uart_rx_len - start);
-            uart_rx_len -= start;
-        }
-
-        uint8_t cmd = uart_rx_buf[1];
-        uint8_t sz = uart_rx_buf[2];
-
-        if (uart_rx_len < sz + 4) {
-            return;
-        }
-
-        handle_uart_command(cmd, &uart_rx_buf[4], sz);
-
-        int packet_len = sz + 4;
-        uart_rx_len -= packet_len;
-        memmove(uart_rx_buf, uart_rx_buf + packet_len, uart_rx_len);
-    }
-}
-
-void uart_send(const char* msg) {
-    uart_write_bytes(UART_NUM, msg, strlen(msg));
-}
-
-void uart_receive_task(void* arg) {
-    uint8_t temp[64];
+static void uart_task(void *arg) {
+    static proto_parser_t parser;
+    uint8_t rx[64];
     while (true) {
-        int len = uart_read_bytes(UART_NUM, temp, sizeof(temp), 20 / portTICK_PERIOD_MS);
-        if (len > 0) {
-            for (int i = 0; i < len && uart_rx_len < UART_RX_BUF_SIZE; ++i) {
-                uart_rx_buf[uart_rx_len++] = temp[i];
+        // Wait for one byte, then take whatever else has arrived.
+        int len = uart_read_bytes(UART_NUM, rx, 1, pdMS_TO_TICKS(UART_IDLE_MS));
+        if (len <= 0) {
+            while (proto_drop_partial(&parser)) {
+                uart_handle_frames(&parser);
             }
-
-            parse_uart_buffer();
+            continue;
+        }
+        int more = uart_read_bytes(UART_NUM, rx + 1, sizeof(rx) - 1, 0);
+        if (more > 0) {
+            len += more;
+        }
+        for (int i = 0; i < len; ++i) {
+            proto_push(&parser, rx[i]);
+            uart_handle_frames(&parser);
         }
     }
 }
 
 void app_main(void) {
-    uart_init();
-    xTaskCreate(uart_receive_task, "uart_rx_task", 2048, NULL, 10, NULL);
-
-    servo_drv_create(0, 0, 15);
-    servo_drv_create(1, 0, 2);
-    servo_drv_create(2, 0, 0);
-    servo_drv_create(3, 1, 4);
-    servo_drv_create(4, 1, 16);
-
-    for (int id = 0; id < SERVOS_CNT; ++id) {
-        servo_drv_start(id);
-        _angle[id] = 0;
-        servo_drv_update(id);
+    hand_settings_t settings;
+    esp_err_t err = settings_load(&settings);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "default settings: %s", esp_err_to_name(err));
+        hand_default_settings(&settings);
     }
+    hand_init(&s_hand, &settings);
 
+    s_hand_lock = xSemaphoreCreateMutex();
+    ESP_ERROR_CHECK(s_hand_lock ? ESP_OK : ESP_ERR_NO_MEM);
+
+    for (int id = 0; id < HAND_SERVOS; ++id) {
+        servo_init(id, s_hand.current[id]);
+    }
+    uart_init();
+
+    // UART0 is also the console: from here on it carries the protocol only.
+    ESP_LOGI(TAG, "ready, firmware %s", HAND_FW_VERSION);
+    esp_log_level_set("*", ESP_LOG_NONE);
+
+    // The servo task has the higher priority, so traffic cannot delay the movement.
+    BaseType_t ok = xTaskCreate(servo_task, "servo", 3072, NULL, 11, NULL);
+    ESP_ERROR_CHECK(ok == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+    ok = xTaskCreate(uart_task, "uart_rx", 4096, NULL, 10, NULL);
+    ESP_ERROR_CHECK(ok == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
 }

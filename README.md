@@ -19,6 +19,7 @@ ESP32 provides processing power, and flexibility for integration with external d
 ## Repository Structure
 - `HandServoCtrl/` — main controller logic for servo control  
 - `hand_servo/` — low-level drivers and usage examples  
+- `PROTOCOL.md` — protocol between the PC and the hand (v2)  
 - `img/` — diagrams and illustrations  
 - `LICENSE` — GPL-3.0 license  
 
@@ -39,6 +40,18 @@ idf.py flash
 ---
 
 ## Build SW
-3. Open HandServoCtrl.sln in MSVC 2019 build and run.
+3. Open HandServoCtrl.sln in Visual Studio 2022 (17.8 or later, .NET 8) build and run.
+
+Firmware and PC application must both be v2: older versions use another protocol.  
+
+To calibrate a finger, right-click its slider and choose *Reset calibration*, then move the slider
+and mark where the finger is open and where it is closed. The hand keeps this in flash.
+Calibrate again if the string slips.
+
+---
+
+## Tests
+- PC: `dotnet test HandServoCtrl/HandServoCtrl.sln`
+- Firmware logic, on the PC: see the command at the top of `hand_servo/test/test_host.c`
 
 ![System Diagram](img/robo_hand_cntrl.jpg)

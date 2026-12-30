@@ -51,3 +51,8 @@ Thumbs.db
 # Release/Debug
 Release/
 Debug/
+# Build output
+build/
+bin/
+obj/
+.vs/

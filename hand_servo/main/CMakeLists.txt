@@ -1,2 +1,3 @@
-idf_component_register(SRCS "hand_servo.c"
-                    INCLUDE_DIRS ".")
+idf_component_register(SRCS "hand_servo.c" "hand.c" "protocol.c"
+                    INCLUDE_DIRS "."
+                    PRIV_REQUIRES esp_driver_mcpwm esp_driver_uart esp_driver_gpio esp_timer nvs_flash)

@@ -1,162 +1,122 @@
-﻿using System.Drawing.Drawing2D;
-using System.Text;
-using String = System.String;
+﻿using System.Buffers.Binary;
 
 namespace HandServoCtrl
 {
-    /// <summary>
-    /// Commands
-    /// </summary>
-    internal enum Commands
+    /// <summary>Protocol v2 commands (see PROTOCOL.md).</summary>
+    internal enum Command : byte
     {
-        GET_VERSION = (byte)0x00,
-        SET_SERVO = (byte)0x01,
-        GET_SERVO = (byte)0x02,
-        SET_ALL_SERVO = (byte)0x03,
-        GET_ALL_SERVO = (byte)0x04,
-        SET_SERVO_BOUNDS = (byte)0x05,
-        GET_SERVO_BOUNDS = (byte)0x06
+        GetInfo = 0x00,
+        SetServo = 0x01,
+        GetServo = 0x02,
+        SetAll = 0x03,
+        GetAll = 0x04,
+        SetCalibration = 0x05,
+        GetCalibration = 0x06,
+        SetConfig = 0x07,
+        GetConfig = 0x08,
+    }
+
+    /// <summary>First payload byte of every reply.</summary>
+    internal enum Status : byte
+    {
+        Ok = 0,
+        BadCommand = 1,
+        BadLength = 2,
+        BadValue = 3,
+        /// <summary>Applied, but not saved to flash.</summary>
+        Storage = 4,
     }
 
     /// <summary>
-    /// Packet
+    /// Protocol v2 frame: FE A2 | CMD | SEQ | LEN | PAYLOAD | CRC16 (little-endian, over CMD..PAYLOAD).
     /// </summary>
-    internal class Packet
+    internal sealed record Packet(byte Cmd, byte Seq, byte[] Payload)
     {
-        static byte _counter = 0;
-        public byte[] _data;
-        /// <summary>
-        /// 
-        /// </summary>
-        private Packet() { _data = new byte[4]; }
+        public const byte Sync0 = 0xFE;
+        public const byte Sync1 = 0xA2;
+        public const byte ReplyFlag = 0x80;
+        public const int HeaderSize = 5;
+        public const int CrcSize = 2;
+        public const int MaxPayload = 64;
 
-        /// <summary>
-        /// 
-        /// </summary>
-        /// <param name="data"></param>
-        public Packet(byte[] data)
+        public byte[] ToBytes()
         {
-            _data = new byte[data.Length];
-            Array.Copy(data, _data, data.Length);
-        }
-
-        /// <summary>
-        /// 
-        /// </summary>
-        /// <param name="cmd"></param>
-        /// <param name="payload"></param>
-        public Packet(byte cmd, byte[]? payload = null)
-        {
-            if (payload != null)
+            if (Payload.Length > MaxPayload)
             {
-                _data = new byte[payload.Length + 4];
-                Array.Copy(payload, 0, _data, 4, payload.Length);
-                _data[2] = (byte)payload.Length;
+                throw new InvalidOperationException($"Payload is longer than {MaxPayload} bytes");
             }
-            else
+            int body = HeaderSize + Payload.Length;
+            var data = new byte[body + CrcSize];
+            data[0] = Sync0;
+            data[1] = Sync1;
+            data[2] = Cmd;
+            data[3] = Seq;
+            data[4] = (byte)Payload.Length;
+            Payload.CopyTo(data, HeaderSize);
+            BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(body), Crc16(data.AsSpan(2, body - 2)));
+            return data;
+        }
+
+        /// <summary>CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF.</summary>
+        public static ushort Crc16(ReadOnlySpan<byte> data)
+        {
+            ushort crc = 0xFFFF;
+            foreach (byte b in data)
             {
-                _data = new byte[4];
-                _data[2] = 0;
+                crc ^= (ushort)(b << 8);
+                for (int bit = 0; bit < 8; bit++)
+                {
+                    crc = (ushort)((crc & 0x8000) != 0 ? (crc << 1) ^ 0x1021 : crc << 1);
+                }
             }
-            _data[0] = 0xFE;
-            _data[1] = cmd;
-            _data[3] = _counter++;
+            return crc;
         }
+    }
 
-        public byte[] Data
-        {
-            get { return _data; }
-        }
+    /// <summary>
+    /// Finds frames in a byte stream however it is cut into chunks. Damaged data is skipped
+    /// one byte at a time, so a good frame that follows a bad one is not lost.
+    /// </summary>
+    internal sealed class PacketParser
+    {
+        private readonly List<byte> _buffer = new();
 
-        public byte[] Header
+        public List<Packet> Add(ReadOnlySpan<byte> data)
         {
-            get { return _data[..3]; }
-        }
-
-        public byte[] Payload
-        {
-            get { return _data[4..]; }
-        }
-        public byte CMD
-        {
-            get { return _data[1]; }
-        }
-
-        public byte Size
-        {
-            get { return _data[2]; }
-        }
-
-        public byte Counter
-        {
-            get { return _data[3]; }
-        }
-
-        public static List<Packet>? Parse(byte[] received_data, int bytes_cnt, ref uint position)
-        {
-            List<Packet>? packets = null;
-            uint i = 0;
-            while (i < bytes_cnt)
+            _buffer.AddRange(data.ToArray());
+            byte[] buf = _buffer.ToArray();
+            var packets = new List<Packet>();
+            int pos = 0;
+            while (pos < buf.Length)
             {
-                if (received_data[i] != 0xFE)
+                int left = buf.Length - pos;
+                if (buf[pos] != Packet.Sync0 ||
+                    (left > 1 && buf[pos + 1] != Packet.Sync1) ||
+                    (left > 4 && buf[pos + 4] > Packet.MaxPayload))
                 {
-                    i++;
+                    pos++;
                     continue;
                 }
-
-                if ((i + 4) > bytes_cnt)
+                if (left < Packet.HeaderSize)
                 {
-                    //Console.WriteLine(String.Format("Packet not full [{0:X}]", received_data[i]));
-                    i++;
+                    break;
+                }
+                int body = Packet.HeaderSize + buf[pos + 4];
+                if (left < body + Packet.CrcSize)
+                {
+                    break;
+                }
+                ushort crc = BinaryPrimitives.ReadUInt16LittleEndian(buf.AsSpan(pos + body));
+                if (Packet.Crc16(buf.AsSpan(pos + 2, body - 2)) != crc)
+                {
+                    pos++;
                     continue;
                 }
-
-                byte sz = received_data[i + 2];
-
-                if (i + 4 + sz > bytes_cnt)
-                {
-                    //Console.WriteLine(String.Format("Packet full [{0:X}]", received_data[i]));
-                    i++;
-                    continue;
-                }
-
-                byte[] data = new byte[4 + sz];
-                Array.Copy(received_data, i, data, 0, 4 + sz);
-                Packet pkt = new Packet(data);
-                Console.WriteLine("<<<" + ToHexString(pkt.Data));
-                if (packets == null)
-                {
-                    packets = new List<Packet>() { pkt };
-                }
-                else
-                {
-                    packets.Add(pkt);
-                }
-
-
-                i += (uint)sz + 4;
-            };
-            position = i;
+                packets.Add(new Packet(buf[pos + 2], buf[pos + 3], buf[(pos + Packet.HeaderSize)..(pos + body)]));
+                pos += body + Packet.CrcSize;
+            }
+            _buffer.RemoveRange(0, pos);
             return packets;
         }
-
-        private static string ToHexString(byte[] bytes)
-        {
-            var sb = new StringBuilder();
-
-            foreach (var b in bytes)
-            {
-                sb.Append(string.Format(" {0:X2}",b));
-            }
-
-            return sb.ToString();
-        }
-
-        public static void Send(System.IO.Ports.SerialPort? port, byte[] data)
-        {
-            Console.WriteLine(">>>" + ToHexString(data));
-            port?.Write(data, 0, data.Length);
-        }
-
     }
 }
