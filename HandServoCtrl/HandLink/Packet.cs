@@ -14,6 +14,8 @@ namespace HandLink
         GetCalibration = 0x06,
         SetConfig = 0x07,
         GetConfig = 0x08,
+        SetWifi = 0x10,
+        GetWifi = 0x11,
     }
 
     /// <summary>First payload byte of every reply.</summary>
@@ -25,6 +27,10 @@ namespace HandLink
         BadValue = 3,
         /// <summary>Applied, but not saved to flash.</summary>
         Storage = 4,
+        /// <summary>Only over USB.</summary>
+        NotAllowed = 5,
+        /// <summary>The hardware reported an error.</summary>
+        Failed = 6,
     }
 
     /// <summary>
@@ -37,7 +43,7 @@ namespace HandLink
         public const byte ReplyFlag = 0x80;
         public const int HeaderSize = 5;
         public const int CrcSize = 2;
-        public const int MaxPayload = 64;
+        public const int MaxPayload = 128;
 
         public byte[] ToBytes()
         {

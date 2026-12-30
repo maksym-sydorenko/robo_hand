@@ -32,6 +32,8 @@ typedef enum {
     CMD_GET_CALIBRATION = 0x06,
     CMD_SET_CONFIG = 0x07,
     CMD_GET_CONFIG = 0x08,
+    CMD_SET_WIFI = 0x10,          // handled outside hand.c
+    CMD_GET_WIFI = 0x11,
     CMD_REPLY = 0x80,             // set in replies
 } hand_cmd_t;
 
@@ -41,6 +43,8 @@ typedef enum {
     STATUS_BAD_LENGTH = 2,
     STATUS_BAD_VALUE = 3,
     STATUS_STORAGE = 4,           // applied, but not saved to flash
+    STATUS_NOT_ALLOWED = 5,       // only over USB
+    STATUS_FAILED = 6,            // the hardware reported an error
 } hand_status_t;
 
 // GET_ALL flag: no angle was set since boot or since the link was lost.

@@ -41,6 +41,7 @@ namespace HandLink
             _session.StateChanged += () => _events.Add(() => StateChanged?.Invoke());
             _session.PoseAdopted += () => _events.Add(() => PoseAdopted?.Invoke());
             _session.Refused += (command, status) => _events.Add(() => Refused?.Invoke(command, status));
+            _session.WifiChanged += (wifi, isSet) => _events.Add(() => WifiChanged?.Invoke(wifi, isSet));
 
             transport.Received += Receive;
             _timer = new Timer(_ => Run(() => _session.Tick(Environment.TickCount64), skipIfBusy: true));
@@ -60,6 +61,12 @@ namespace HandLink
 
         /// <summary>The hand refused a command.</summary>
         public event Action<Command, Status>? Refused;
+
+        /// <summary>
+        /// State of the hand's Wi-Fi, after <see cref="RequestWifi"/> (false) or once new
+        /// settings were taken (true).
+        /// </summary>
+        public event Action<WifiStatus, bool>? WifiChanged;
 
         /// <summary>The channel broke; the connection has closed.</summary>
         public event Action<Exception>? Failed;
@@ -91,6 +98,20 @@ namespace HandLink
         /// <summary>Set the angles of the open and the closed finger; the hand keeps them in flash.</summary>
         public void SetCalibration(int servo, int open, int closed) =>
             Run(() => _session.SetCalibration(servo, open, closed));
+
+        /// <summary>
+        /// Give the hand a Wi-Fi network and the key that will control it
+        /// (<see cref="UdpTransport.CreateKey"/>). Only over USB. The key is in force once
+        /// <see cref="WifiChanged"/> says that the settings were taken.
+        /// </summary>
+        /// <exception cref="ArgumentException">not a possible name or password</exception>
+        public void SetWifi(string ssid, string password, byte[] key) => Run(() => _session.SetWifi(ssid, password, key));
+
+        /// <summary>Make the hand forget its Wi-Fi. Only over USB.</summary>
+        public void TurnWifiOff() => Run(_session.TurnWifiOff);
+
+        /// <summary>Ask for the state of the Wi-Fi: <see cref="WifiChanged"/>.</summary>
+        public void RequestWifi() => Run(_session.RequestWifi);
 
         public void Dispose() => Close();
 

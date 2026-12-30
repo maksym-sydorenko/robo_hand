@@ -1,11 +1,14 @@
-// Host tests for protocol.c and hand.c (no ESP-IDF needed):
-//   gcc -Wall -Wextra -I../main test_host.c ../main/protocol.c ../main/hand.c -o test_host && ./test_host
+// Host tests for the firmware logic (no ESP-IDF needed):
+//   gcc -Wall -Wextra -I../main test_host.c ../main/{protocol,hand,secure_link,wifi_settings}.c -o test_host && ./test_host
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "hand.h"
+#include "hmac_sha256.h"
 #include "protocol.h"
+#include "secure_link.h"
+#include "wifi_settings.h"
 
 static int s_failed;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s\n", __func__, __LINE__, #c); s_failed++; } } while (0)
@@ -197,6 +200,130 @@ static void test_settings(void) {
     CHECK(h.current[2] == 1000); // starts with the finger open
 }
 
+// ---- secure_link ----
+
+static void fixed_random(uint8_t *out, size_t len) { memset(out, 0x22, len); }
+static uint8_t s_random;
+static void counting_random(uint8_t *out, size_t len) { memset(out, ++s_random, len); }
+
+// A client's datagrams, made as the PC makes them.
+typedef struct { uint8_t key[32]; uint32_t tx; } client_t;
+
+static size_t client_hello(uint8_t nonce, const uint8_t *key, uint8_t *out) {
+    uint8_t mac[32];
+    out[0] = 0xA3; out[1] = 1;
+    memset(out + 2, nonce, 16);
+    hmac_sha256(key, 16, out, 18, mac);
+    memcpy(out + 18, mac, 16);
+    return 34;
+}
+
+static void client_welcome(client_t *c, const uint8_t *key, const uint8_t *welcome) {
+    uint8_t seed[39] = {'s', 'e', 's', 's', 'i', 'o', 'n'};
+    memcpy(seed + 7, welcome + 2, 32);
+    hmac_sha256(key, 16, seed, 39, c->key);
+    c->tx = 0;
+}
+
+static size_t client_data(client_t *c, uint8_t *out) {
+    uint8_t mac[32];
+    uint32_t n = ++c->tx;
+    out[0] = 0xA3; out[1] = 3;
+    for (int i = 0; i < 4; ++i) out[2 + i] = (uint8_t)(n >> (8 * i));
+    memcpy(out + 6, "frame", 5);
+    hmac_sha256(c->key, 32, out, 11, mac);
+    memcpy(out + 11, mac, 16);
+    return 27;
+}
+
+static void test_secure_vectors(void) {
+    // Made with Python's hmac; the same bytes are checked in the PC tests (SecureLinkTests.cs).
+    static const uint8_t hello[] = {0xA3, 0x01, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E, 0x81, 0x0D, 0x2F, 0x9F, 0x82, 0xEB, 0x6C, 0x80, 0x38, 0xC8, 0xE3, 0xA8, 0x52, 0xA9, 0x28};
+    static const uint8_t welcome[] = {0xA3, 0x02, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0xA3, 0x65, 0x27, 0xB7, 0x7B, 0xD6, 0x74, 0x3F, 0xAE, 0x76, 0xDC, 0xB4, 0x9A, 0xC6, 0xA1, 0x51};
+    static const uint8_t to_hand[] = {0xA3, 0x03, 0x01, 0x00, 0x00, 0x00, 0xFE, 0xA2, 0x01, 0x07, 0x03, 0x02, 0x84, 0x03, 0xE7, 0x3E, 0xA6, 0x6E, 0x12, 0xE7, 0xA2, 0x14, 0xC2, 0x5B, 0x11, 0xFD, 0x8A, 0x1A, 0x9F, 0xDE, 0x51, 0x26};
+    static const uint8_t from_hand[] = {0xA3, 0x04, 0x01, 0x00, 0x00, 0x00, 0xFE, 0xA2, 0x01, 0x07, 0x03, 0x02, 0x84, 0x03, 0xE7, 0x3E, 0xCB, 0x89, 0x41, 0xFB, 0x43, 0xB7, 0xE5, 0xF7, 0x0F, 0xD9, 0x49, 0x8B, 0xCD, 0xA0, 0x2C, 0x0D};
+    uint8_t key[16], out[SL_MAX_DATAGRAM];
+    size_t n = 0;
+    secure_link_t l;
+    for (int i = 0; i < 16; ++i) key[i] = (uint8_t)i;
+    sl_init(&l, key, hmac_sha256, fixed_random);
+    CHECK(sl_receive(&l, hello, sizeof(hello), 0, out, &n) == SL_WELCOME && n == sizeof(welcome) && !memcmp(out, welcome, n));
+    CHECK(sl_receive(&l, to_hand, sizeof(to_hand), 0, out, &n) == SL_FRAME && n == 10 && !memcmp(out, to_hand + 6, n));
+    CHECK(sl_seal(&l, to_hand + 6, 10, out) == sizeof(from_hand) && !memcmp(out, from_hand, sizeof(from_hand)));
+}
+
+static void test_secure_link(void) {
+    uint8_t key[16] = {1, 2, 3}, wrong[16] = {1, 2, 4}, d[SL_MAX_DATAGRAM + 1], first[64], out[SL_MAX_DATAGRAM];
+    size_t n, len;
+    secure_link_t l;
+    client_t a, b;
+    sl_init(&l, key, hmac_sha256, counting_random);
+
+    len = client_hello(5, wrong, d);
+    CHECK(sl_receive(&l, d, len, 0, out, &n) == SL_IGNORE);
+    memset(&a, 0, sizeof(a));
+    len = client_data(&a, d);
+    CHECK(sl_receive(&l, d, len, 0, out, &n) == SL_IGNORE); // no session: an all-zero key is not one
+
+    len = client_hello(5, key, d);
+    CHECK(sl_receive(&l, d, len, 0, out, &n) == SL_WELCOME);
+    memcpy(first, out, n);
+    CHECK(sl_receive(&l, d, len, 0, out, &n) == SL_WELCOME && !memcmp(first, out, n)); // broadcast twice
+    client_welcome(&a, key, out);
+
+    size_t len1 = client_data(&a, first);
+    CHECK(sl_receive(&l, first, len1, 100, out, &n) == SL_FRAME && n == 5 && !memcmp(out, "frame", 5));
+    CHECK(sl_receive(&l, first, len1, 100, out, &n) == SL_IGNORE); // replayed
+    len = client_data(&a, d);
+    for (size_t i = 0; i < len; ++i) {
+        d[i] ^= 1;
+        CHECK(sl_receive(&l, d, len, 100, out, &n) == SL_IGNORE);
+        d[i] ^= 1;
+    }
+    CHECK(sl_receive(&l, d, len, 100, out, &n) == SL_FRAME);
+    for (size_t i = 0; i < len; ++i) CHECK(sl_receive(&l, d, i, 100, out, &n) == SL_IGNORE); // cut short
+    CHECK(sl_receive(&l, d, sizeof(d), 100, out, &n) == SL_IGNORE);
+
+    // A second client greets: the first one stays until it has been silent.
+    len = client_hello(6, key, d);
+    CHECK(sl_receive(&l, d, len, 200, out, &n) == SL_WELCOME);
+    client_welcome(&b, key, out);
+    len = client_data(&b, d);
+    CHECK(sl_receive(&l, d, len, 300, out, &n) == SL_IGNORE);
+    len = client_data(&a, d);
+    CHECK(sl_receive(&l, d, len, 400, out, &n) == SL_FRAME);
+    len = client_data(&b, d);
+    CHECK(sl_receive(&l, d, len, 400 + SL_TAKEOVER_MS + 1, out, &n) == SL_FRAME);
+    len = client_data(&a, d);
+    CHECK(sl_receive(&l, d, len, 9000, out, &n) == SL_IGNORE); // the old session is over
+
+    // An old greeting replayed later gives nothing: the session key is another one.
+    len = client_hello(5, key, d);
+    CHECK(sl_receive(&l, d, len, 90000, out, &n) == SL_WELCOME);
+    CHECK(sl_receive(&l, first, len1, 90000, out, &n) == SL_IGNORE);
+}
+
+static void test_wifi_settings(void) {
+    wifi_settings_t s;
+    uint8_t p[PROTO_MAX_PAYLOAD] = {0};
+    CHECK(wifi_settings_parse(p, 1, &s) && s.ssid[0] == 0);
+    CHECK(!wifi_settings_parse(p, 0, &s) && !wifi_settings_parse(p, 5, &s));
+    // The longest: 32 + 63 characters.
+    p[0] = 32; memset(p + 1, 's', 32);
+    p[33] = 63; memset(p + 34, 'p', 63);
+    memset(p + 97, 0x77, 16);
+    CHECK(wifi_settings_parse(p, 113, &s) && strlen(s.ssid) == 32 && strlen(s.password) == 63 && s.key[15] == 0x77);
+    for (int len = 1; len < 128; ++len) CHECK(len == 113 || !wifi_settings_parse(p, (uint8_t)len, &s));
+    p[33] = 7;
+    CHECK(!wifi_settings_parse(p, 1 + 32 + 1 + 7 + 16, &s)); // password too short
+    p[33] = 0;
+    CHECK(wifi_settings_parse(p, 1 + 32 + 1 + 16, &s) && s.password[0] == 0); // open network
+    p[33] = 63; p[5] = 0;
+    CHECK(!wifi_settings_parse(p, 113, &s));
+    p[0] = 33; p[5] = 's';
+    CHECK(!wifi_settings_parse(p, 114, &s));
+}
+
 int main(void) {
     test_encoding();
     test_parser();
@@ -204,6 +331,9 @@ int main(void) {
     test_commands();
     test_motion();
     test_settings();
+    test_secure_vectors();
+    test_secure_link();
+    test_wifi_settings();
     printf(s_failed ? "%d FAILED\n" : "all passed\n", s_failed);
     return s_failed != 0;
 }

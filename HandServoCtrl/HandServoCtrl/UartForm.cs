@@ -4,12 +4,14 @@ using System.IO.Ports;
 namespace HandServoCtrl
 {
     /// <summary>
-    /// Choice of the serial port. The other settings are fixed by the firmware (115200 8N1)
+    /// Choice of the serial port or Wi-Fi. The other settings are fixed by the firmware (115200 8N1)
     /// and only shown.
     /// </summary>
     public partial class UartForm : Form
     {
-        private const string KeyPath = @"SOFTWARE\MaxSyd\HandleCntrl";
+        public const string WifiName = "Wi-Fi";
+
+        internal const string KeyPath = @"SOFTWARE\MaxSyd\HandleCntrl";
         private const string KeyValue = "Serial";
 
         public UartForm()
@@ -19,6 +21,10 @@ namespace HandServoCtrl
             foreach (string name in SerialPort.GetPortNames().Distinct())
             {
                 cbPortName.Items.Add(name);
+            }
+            if (WifiKey.Load() != null)
+            {
+                cbPortName.Items.Add(WifiName);
             }
             cbPortName.SelectedItem = SavedPort;
 

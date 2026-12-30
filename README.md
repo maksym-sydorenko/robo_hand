@@ -50,6 +50,14 @@ To calibrate a finger, right-click its slider and choose *Reset calibration*, th
 and mark where the finger is open and where it is closed. The hand keeps this in flash.
 Calibrate again if the string slips.
 
+### Wi-Fi
+1. Connect over USB and open *Wi-Fi setup*. Enter the network (2.4 GHz) and its password, press *Connect*
+   and wait for "Connected".
+2. Disconnect, choose *Wi-Fi* in *Config* and connect. The USB cable is not needed any more, if the
+   ESP32 has another power supply.
+
+Only the PC it was set up from can control the hand over Wi-Fi; setting it up again gives a new key.
+
 ---
 
 ## Tests

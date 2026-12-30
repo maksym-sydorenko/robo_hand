@@ -1,4 +1,5 @@
 using HandLink;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 
 namespace HandServoCtrl
@@ -11,7 +12,9 @@ namespace HandServoCtrl
         private readonly AboutBox _aboutBox = new();
         private readonly TrackBar[] _sliders;
         private HandConnection? _hand;
+        private bool _overUsb;
         private bool _showingPose;
+        private readonly ToolStripMenuItem _wifiMenuItem = new("Wi-Fi setup");
         private readonly int?[] _markedOpen = new int?[HandSession.Servos];
         private readonly int?[] _markedClosed = new int?[HandSession.Servos];
 
@@ -31,6 +34,8 @@ namespace HandServoCtrl
                 };
                 _sliders[i].ContextMenuStrip = CreateCalibrationMenu(servo);
             }
+            _wifiMenuItem.Click += (_, _) => SetUpWifi();
+            msMain.Items.Add(_wifiMenuItem);
             FormClosed += (_, _) => _hand?.Dispose();
             AllocConsole();
             UpdateUi();
@@ -51,9 +56,12 @@ namespace HandServoCtrl
 
             try
             {
-                _hand = new HandConnection(new SerialTransport(portName), PacketLog.Write);
+                ITransport transport = portName != UartForm.WifiName ? new SerialTransport(portName)
+                    : new UdpTransport(WifiKey.Load() ?? throw new InvalidOperationException("Set up Wi-Fi over USB first"));
+                _hand = new HandConnection(transport, PacketLog.Write);
+                _overUsb = transport is SerialTransport;
             }
-            catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException or ArgumentException)
+            catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException or ArgumentException or SocketException)
             {
                 ShowError(ex);
                 return;
@@ -91,8 +99,10 @@ namespace HandServoCtrl
             Text = connected ? $"Handle servo control [Connected {_hand!.Name}]" : "Handle servo control [Disconnected]";
             tssStatus.Text = !connected ? "Disconnected"
                 : ready ? $"FW version: {_hand!.Version}"
-                : _hand!.Lost ? "No reply: check the port, the power and that the firmware is v2"
+                : _hand!.Lost ? (_overUsb ? "No reply: check the port, the power and that the firmware is v2"
+                    : "No reply: check that the hand is on, in the same network and not in use over USB")
                 : "Connecting...";
+            _wifiMenuItem.Enabled = ready && _overUsb;
             foreach (TrackBar slider in _sliders)
             {
                 slider.Enabled = ready;
@@ -159,6 +169,15 @@ namespace HandServoCtrl
                 return;
             }
             hand.SetCalibration(servo, open, closed);
+        }
+
+        private void SetUpWifi()
+        {
+            if (_hand is { Ready: true } hand)
+            {
+                using var form = new WifiForm(hand);
+                form.ShowDialog(this);
+            }
         }
 
         private string ChoosePort()

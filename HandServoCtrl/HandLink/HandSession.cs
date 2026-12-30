@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Text;
 
 namespace HandLink
 {
@@ -52,6 +53,12 @@ namespace HandLink
         /// <summary>The hand refused a command.</summary>
         public event Action<Command, Status>? Refused;
 
+        /// <summary>
+        /// State of the hand's Wi-Fi, after <see cref="RequestWifi"/> (false) or once new
+        /// settings were taken (true).
+        /// </summary>
+        public event Action<WifiStatus, bool>? WifiChanged;
+
         /// <summary>Angle of a servo (from 0), tenths of a degree.</summary>
         public int Target(int servo) => _target[servo];
 
@@ -90,6 +97,37 @@ namespace HandLink
             BinaryPrimitives.WriteUInt16LittleEndian(payload.AsSpan(3), (ushort)closed);
             Send(Command.SetCalibration, payload);
         }
+
+        /// <summary>Give the hand a Wi-Fi network and the key that will control it. Only over USB.</summary>
+        /// <exception cref="ArgumentException">not a possible name or password</exception>
+        public void SetWifi(string ssid, string password, byte[] key)
+        {
+            byte[] name = Encoding.UTF8.GetBytes(ssid), pass = Encoding.UTF8.GetBytes(password);
+            if (name.Length is 0 or > 32 || name.Contains((byte)0))
+            {
+                throw new ArgumentException("The network name must have 1 to 32 characters");
+            }
+            if (pass.Length is not 0 and (< 8 or > 63) || pass.Contains((byte)0))
+            {
+                throw new ArgumentException("The password must have 8 to 63 characters, or none for an open network");
+            }
+            if (key.Length != UdpTransport.KeySize)
+            {
+                throw new ArgumentException($"The key must have {UdpTransport.KeySize} bytes");
+            }
+            var payload = new List<byte> { (byte)name.Length };
+            payload.AddRange(name);
+            payload.Add((byte)pass.Length);
+            payload.AddRange(pass);
+            payload.AddRange(key);
+            Send(Command.SetWifi, payload.ToArray());
+        }
+
+        /// <summary>Make the hand forget its Wi-Fi. Only over USB.</summary>
+        public void TurnWifiOff() => Send(Command.SetWifi, 0);
+
+        /// <summary>Ask for the state of the Wi-Fi: <see cref="WifiChanged"/>.</summary>
+        public void RequestWifi() => Send(Command.GetWifi);
 
         public void Tick(long nowMs)
         {
@@ -164,7 +202,7 @@ namespace HandLink
             switch (command)
             {
                 case Command.GetInfo when data.Length >= 1:
-                    Version = System.Text.Encoding.ASCII.GetString(data[1..]);
+                    Version = Encoding.ASCII.GetString(data[1..]);
                     UpdateReady(true);
                     break;
                 case Command.GetCalibration or Command.SetCalibration when data.Length == 5 && data[0] is >= 1 and <= Servos:
@@ -177,6 +215,12 @@ namespace HandLink
                     break;
                 case Command.GetAll when data.Length == 1 + 4 * Servos:
                     ReceivePose(packet.Seq, data);
+                    break;
+                case Command.GetWifi or Command.SetWifi:
+                    if (WifiStatus.Parse(data) is WifiStatus wifi)
+                    {
+                        WifiChanged?.Invoke(wifi, command == Command.SetWifi);
+                    }
                     break;
             }
         }
