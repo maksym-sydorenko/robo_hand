@@ -88,7 +88,6 @@
             tbServo1.Size = new Size(541, 56);
             tbServo1.TabIndex = 2;
             tbServo1.Value = 90;
-            tbServo1.Scroll += tbServo1_Scroll;
             // 
             // tbServo4
             // 
@@ -98,7 +97,6 @@
             tbServo4.Size = new Size(540, 56);
             tbServo4.TabIndex = 5;
             tbServo4.Value = 90;
-            tbServo4.Scroll += tbServo4_Scroll;
             // 
             // tbServo2
             // 
@@ -108,7 +106,6 @@
             tbServo2.Size = new Size(540, 56);
             tbServo2.TabIndex = 3;
             tbServo2.Value = 90;
-            tbServo2.Scroll += tbServo2_Scroll;
             // 
             // tbServo3
             // 
@@ -118,7 +115,6 @@
             tbServo3.Size = new Size(540, 56);
             tbServo3.TabIndex = 4;
             tbServo3.Value = 90;
-            tbServo3.Scroll += tbServo3_Scroll;
             // 
             // tbServo5
             // 
@@ -128,7 +124,6 @@
             tbServo5.Size = new Size(540, 56);
             tbServo5.TabIndex = 0;
             tbServo5.Value = 90;
-            tbServo5.Scroll += tbServo5_Scroll;
             // 
             // statusStrip1
             // 
